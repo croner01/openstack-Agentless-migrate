@@ -1854,22 +1854,33 @@ async function restoreLastSubmit() {
     return true;
 }
 
-/* 续跑被进程中断的作业：回放原参数 → 补填口令 → 提交到 /resume。
+/* 作业能不能"沿用原作业重跑"：被进程退出/Pod 重启打断，或中转机通道的盘都
+   拷完但建目标机失败（卷还在，重跑不必再拷几小时）。作业仍在运行时不给这个
+   入口——那时失败盘由各 VM 的「重试」按钮处理，避免同一批 VM 被并发跑两遍。 */
+function canResumeJob(job) {
+    if (!job) return false;
+    if (job.interrupted) return true;
+    if (job.status === 'running') return false;
+    return (job.vms || []).some(vm => vm.status !== 'success'
+        && vm.status !== 'preflight_failed' && vm.status !== 'cancelled');
+}
+
+/* 续跑/重跑未完成的 VM：回放原参数 → 补填口令 → 提交到 /resume。
    必须沿用同一个 job_id：台账偏移、已派生的拷贝卷、已写入数据的目标卷都在
    原作业名下，换新作业等于全部重来（大容量盘重新打快照要几小时）。 */
 async function resumeInterruptedJob() {
     const job = state.currentJob;
-    if (!job || !job.interrupted) return;
+    if (!canResumeJob(job)) return;
     // 回放失败（服务器没存过这个作业的提交参数）时不能续跑：续跑复用作业里的
     // VM 清单，但向导里停着别的清单，确认弹窗会报出错误的台数与参数。
     if (!(await restoreLastSubmit())) {
-        toast('服务器没有保存这个作业的提交参数，无法续跑；请用「调整参数重新提交」', 'error');
+        toast('服务器没有保存这个作业的提交参数，无法重跑；请用「调整参数重新提交」', 'error');
         return;
     }
     // resetWizard() 在 restoreLastSubmit 里跑过，标记必须在它之后再置位。
     state.resumeJobId = job.id;
-    toast('已回放原作业参数。补填口令后点「开始迁移」即续跑原作业，'
-        + '已完成的盘与目标卷会继续复用', 'success');
+    toast('已回放原作业参数。补填口令后点「开始迁移」即重跑未完成的 VM，'
+        + '已完成的盘与已写入数据的目标卷会继续复用', 'success');
 }
 
 /* ═══════════ 环境档案：向导下拉 + 档案页 ═══════════ */
@@ -3588,7 +3599,9 @@ function originJobNotice() {
     if (state.resumeJobId) {
         return '<li>本次是<b>续跑原作业</b> <b class="mono">' + escapeHtml(state.resumeJobId) + '</b>：'
             + '沿用同一份台账，已完成的盘、已写入数据的目标卷与拷贝断点都会复用；'
-            + '已成功的 VM 不会重跑，其余 VM 从中断处继续。</li>';
+            + '已成功的 VM 不会重跑，其余 VM 从中断处继续；'
+            + '「盘都拷完但建目标机失败」的 VM 会直接复用它已拷贝的目标卷重试，'
+            + '不会重新传输。</li>';
     }
     if (!state.wizardOriginJobId) return '';
     const id = escapeHtml(state.wizardOriginJobId);
@@ -4036,11 +4049,14 @@ function renderJob(job) {
     }
     const resumeBtn = $('#job-resume-btn');
     if (resumeBtn) {
-        // 只在"上次运行被进程退出/Pod 重启打断"时出现：续跑沿用同一个作业，
-        // 能复用台账偏移、派生卷和已写入的目标卷，比重新提交省几小时。
-        resumeBtn.style.display = job.interrupted ? '' : 'none';
-        resumeBtn.title = job.interrupted
-            ? '沿用原作业续跑未完成的盘（已续跑 ' + (job.resume_count || 0) + ' 次）'
+        // 被进程打断、或中转机通道"盘都拷完但建目标机失败"时出现：沿用同一个
+        // 作业，台账偏移、派生卷和已写入的目标卷都能复用，比重提交省几小时。
+        const canResume = canResumeJob(job);
+        resumeBtn.style.display = canResume ? '' : 'none';
+        resumeBtn.textContent = job.interrupted ? '继续未完成的盘' : '重跑未完成的 VM';
+        resumeBtn.title = canResume
+            ? '沿用原作业重跑未完成的 VM：已拷贝的目标卷与台账偏移继续复用'
+                + '（已续跑 ' + (job.resume_count || 0) + ' 次）'
             : '';
     }
 

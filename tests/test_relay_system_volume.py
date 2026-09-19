@@ -118,11 +118,38 @@ class ForcedServerDeleteTest(unittest.TestCase):
 
         conn.compute.delete_server.assert_called_once_with("srv-1", force=True)
 
-    def test_delete_server_defaults_to_plain_delete(self):
+    def test_delete_server_defaults_to_force_delete(self):
+        """默认硬删：软删除云上普通 delete 会把实例/启动卷滞留整个回收窗口。"""
         conn = mock.MagicMock()
         os_utils = OpenStackUtils(conn=conn)
 
         os_utils.delete_server("srv-1")
+
+        conn.compute.delete_server.assert_called_once_with("srv-1", force=True)
+
+    def test_delete_server_falls_back_when_force_delete_denied(self):
+        """云侧禁用 os-force_delete 时回退普通删除，并提示可能是软删除云。"""
+        conn = mock.MagicMock()
+        conn.compute.delete_server.side_effect = [Exception("policy denied"), None]
+        os_utils = OpenStackUtils(conn=conn)
+
+        with self.assertLogs("root", level="WARNING") as logs:
+            os_utils.delete_server("srv-1")
+
+        self.assertEqual(
+            conn.compute.delete_server.call_args_list,
+            [
+                mock.call("srv-1", force=True),
+                mock.call("srv-1"),
+            ],
+        )
+        self.assertIn("reclaim_instance_interval", "\n".join(logs.output))
+
+    def test_delete_server_can_still_request_plain_delete(self):
+        conn = mock.MagicMock()
+        os_utils = OpenStackUtils(conn=conn)
+
+        os_utils.delete_server("srv-1", force=False)
 
         conn.compute.delete_server.assert_called_once_with("srv-1")
 

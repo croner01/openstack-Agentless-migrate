@@ -2,7 +2,11 @@ import unittest
 from unittest import mock
 from types import SimpleNamespace
 
-from openstack_utils import CINDER_VOLUME_AZ, OpenStackUtils
+from openstack_utils import (
+    CINDER_VOLUME_AZ,
+    OpenStackUtils,
+    is_platform_lock_error,
+)
 
 
 class _NotFound(Exception):
@@ -77,6 +81,143 @@ class WaitServerBootedTest(unittest.TestCase):
             self.os_utils.wait_server_booted(
                 "srv-1", timeout=5, poll_interval=0, not_found_grace=5
             )
+
+    def test_wait_server_booted_surfaces_instance_fault(self):
+        """只报状态 ERROR 没法定位；要把 Nova fault 原文带上。"""
+        self.conn.compute.get_server.return_value = SimpleNamespace(
+            status="ERROR",
+            id="srv-1",
+            fault={
+                "message": (
+                    "libvirt.libvirtError: operation failed: resume operation failed"
+                ),
+                "details": "",
+            },
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.os_utils.wait_server_booted(
+                "srv-1", timeout=5, poll_interval=0, not_found_grace=5
+            )
+
+        self.assertIn("resume operation failed", str(ctx.exception))
+
+
+class PlatformLockErrorTest(unittest.TestCase):
+    """区分"平台残留锁"和普通建机失败：只有前者才值得换节点重试。"""
+
+    def test_matches_libvirt_resume_failure(self):
+        self.assertTrue(
+            is_platform_lock_error(
+                "VM srv-1 状态异常: ERROR",
+                "libvirt.libvirtError: operation failed: resume operation failed",
+            )
+        )
+
+    def test_matches_etcd_lock_acquisition_failure(self):
+        self.assertTrue(
+            is_platform_lock_error(
+                "virLockManagerEtcdAcquire:386 : Failed to acquire lock "
+                "for instance-00000224"
+            )
+        )
+
+    def test_ignores_unrelated_build_failures(self):
+        self.assertFalse(
+            is_platform_lock_error("Volume vol-1 is still in use", "")
+        )
+
+
+class ServerFaultTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = mock.MagicMock()
+        self.os_utils = OpenStackUtils(conn=self.conn)
+
+    def test_get_server_fault_flattens_message_and_details(self):
+        self.conn.compute.get_server.return_value = SimpleNamespace(
+            id="srv-1",
+            fault={"message": "resume operation failed", "code": 500, "details": "d"},
+        )
+
+        fault = self.os_utils.get_server_fault("srv-1")
+
+        self.assertIn("resume operation failed", fault["text"])
+        self.assertEqual(fault["raw"]["code"], 500)
+
+    def test_get_server_fault_returns_empty_when_unavailable(self):
+        self.conn.compute.get_server.side_effect = RuntimeError("boom")
+
+        self.assertEqual(self.os_utils.get_server_fault("srv-1"), {})
+
+    def test_server_host_reads_compute_host(self):
+        self.conn.compute.get_server.return_value = SimpleNamespace(
+            id="srv-1", compute_host="node-2.domain.tld"
+        )
+
+        self.assertEqual(self.os_utils.server_host("srv-1"), "node-2.domain.tld")
+
+
+class ListComputeHostsTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = mock.MagicMock()
+        self.os_utils = OpenStackUtils(conn=self.conn)
+
+    def test_filters_compute_services_by_zone_and_health(self):
+        self.conn.compute.services.return_value = [
+            SimpleNamespace(
+                host="node-2.domain.tld",
+                binary="nova-compute",
+                state="up",
+                status="enabled",
+                availability_zone="az2",
+            ),
+            SimpleNamespace(
+                host="node-3.domain.tld",
+                binary="nova-compute",
+                state="up",
+                status="enabled",
+                availability_zone="az2",
+            ),
+            SimpleNamespace(
+                host="node-9.domain.tld",
+                binary="nova-compute",
+                state="up",
+                status="enabled",
+                availability_zone="az1",
+            ),
+            SimpleNamespace(
+                host="node-down.domain.tld",
+                binary="nova-compute",
+                state="down",
+                status="enabled",
+                availability_zone="az2",
+            ),
+        ]
+
+        self.assertEqual(
+            self.os_utils.list_compute_hosts("az2"),
+            ["node-2.domain.tld", "node-3.domain.tld"],
+        )
+
+    def test_falls_back_to_hypervisors_when_services_denied(self):
+        self.conn.compute.services.side_effect = Exception("policy denied")
+        self.conn.compute.hypervisors.return_value = [
+            SimpleNamespace(
+                hypervisor_hostname="node-3.domain.tld",
+                state="up",
+                status="enabled",
+            )
+        ]
+
+        self.assertEqual(
+            self.os_utils.list_compute_hosts("az2"), ["node-3.domain.tld"]
+        )
+
+    def test_returns_empty_when_hosts_cannot_be_listed(self):
+        self.conn.compute.services.side_effect = Exception("policy denied")
+        self.conn.compute.hypervisors.side_effect = Exception("policy denied")
+
+        self.assertEqual(self.os_utils.list_compute_hosts("az2"), [])
 
 
 class BdmBuildTest(unittest.TestCase):

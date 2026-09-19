@@ -897,8 +897,41 @@ class JobResumeTest(unittest.TestCase):
         job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
         job.status = JobStatus.FAILED
 
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as ctx:
             self.manager.resume(job.id)
+
+        self.assertIn("调整参数重新提交", str(ctx.exception))
+
+    def test_resume_reruns_failed_vm_of_finished_job(self):
+        """中转机通道"盘都拷完、建目标机失败"：沿用原作业重跑只重建目标机。"""
+        job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
+        vm = job.vms[0]
+        vm.start()
+        vm.relay_disks = [
+            {"volume_id": "vol-1", "status": "success", "target_volume_id": "t-1"}
+        ]
+        vm.mark_failed("VM srv-tgt 状态异常: ERROR（期望 ACTIVE）")
+        job.status = JobStatus.COMPLETED
+
+        resumed = self.manager.resume(job.id)
+
+        self.assertEqual(resumed.status, JobStatus.RUNNING)
+        self.assertEqual(resumed.resume_count, 1)
+        self.assertEqual(resumed.vms[0].status, VmStatus.QUEUED)
+        self.assertIsNone(resumed.vms[0].error)
+        self.assertIsNone(resumed.vms[0].finished_at)
+        # 目标卷指向必须原样保留：重跑靠它跳过几小时的重新拷贝。
+        self.assertEqual(resumed.vms[0].relay_disks[0]["target_volume_id"], "t-1")
+
+    def test_resume_rejects_job_whose_vms_never_ran(self):
+        """没跑过的作业（例如提交后线程没起来）不提供重跑入口。"""
+        job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
+        job.status = JobStatus.FAILED
+
+        with self.assertRaises(ValueError) as ctx:
+            self.manager.resume(job.id)
+
+        self.assertIn("调整参数重新提交", str(ctx.exception))
 
     def test_resume_rejects_job_with_live_worker(self):
         restarted, job = self._interrupted_job()

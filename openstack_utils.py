@@ -150,6 +150,51 @@ def _is_attachment_busy_error(exc: Exception) -> bool:
     return any(marker in text for marker in _ATTACHMENT_BUSY_MARKERS)
 
 
+#: 平台侧"残留锁"把建机卡死的报错特征。
+#:
+#: 典型现场：宿主机上的 etcdlock-manager 因重启/续租竞态留下
+#: ``volume-<boot-vol>.json`` 锁，锁里的 qemu pid 还指向同一节点上的常驻中转机；
+#: Nova 起目标机时 libvirt ``virDomainResume`` 拿不到锁，实例被打成 ERROR。
+#: 这类失败和建机请求本身无关，换一个计算节点就会好，值得自动重试一次。
+PLATFORM_LOCK_ERROR_MARKERS = (
+    "resume operation failed",
+    "failed to acquire lock",
+    "virlockmanageretcdacquire",
+    "failed to resume",
+)
+
+
+def is_platform_lock_error(*texts: Any) -> bool:
+    """报错是否属于"平台残留锁"（宿主机锁/qemu resume 失败）。
+
+    入参可以是异常文本、Nova ``instance.fault`` 的 message/details 等任意多段
+    文本，任意一段命中特征即判定为残留锁。
+    """
+    haystack = " ".join(str(text or "") for text in texts).lower()
+    return any(marker in haystack for marker in PLATFORM_LOCK_ERROR_MARKERS)
+
+
+#: 目标端建机撞上平台残留锁后，重试前的随机抖动上限（秒）。
+#:
+#: etcdlock 的 lease TTL 约 60s，抖动只是给平台一点自愈窗口并错开并发重试，
+#: 只在"失败重试"这条路径上生效，不会拖慢正常的首次建机。
+TARGET_BUILD_RETRY_JITTER_SECONDS = 60.0
+
+
+def target_build_retry_jitter_default() -> float:
+    """建机重试前的随机抖动上限（秒）；0 = 不抖动。
+
+    只在重试之间生效。首次建机前的统一 sleep 不在考虑范围内：残留锁是
+    宿主机本地的，随机 sleep 并不能决定调度落到哪台机器，只会让每台 VM 都
+    多等一段时间。
+    """
+    return env_float(
+        "MIGRATION_TARGET_BUILD_RETRY_JITTER_SECONDS",
+        TARGET_BUILD_RETRY_JITTER_SECONDS,
+        minimum=0.0,
+    )
+
+
 class OpenStackUtils:
     def __init__(self, auth_args: dict[str, Any] | None = None, conn=None):
         """Wrap an openstacksdk connection.
@@ -315,6 +360,24 @@ class OpenStackUtils:
 
     def get_server_detail(self, server_id: str):
         return self.conn.compute.get_server(server_id)
+
+    def server_exists(self, server_id: str) -> bool:
+        """实例是否还存在（404 视为不存在）。
+
+        建机前清理残留资源时用它区分两类情况：实例还在（走 Nova 卸载/报人工
+        处理）与实例已经被删（Nova 侧没有入口，只能清 Cinder 的 attachment
+        记录）。查询失败但不是 404 时按"存在"处理——宁可多报一次人工处理，
+        也不能在判断失误时把别人的卷/端口拆了。
+        """
+        if not server_id:
+            return False
+        try:
+            server = self.conn.compute.get_server(server_id)
+        except Exception as exc:  # noqa: BLE001 - 404 是唯一"确定不存在"的信号
+            if self._is_not_found(exc):
+                return False
+            raise
+        return server is not None
 
     def get_volume(self, volume_id: str):
         return self.conn.block_storage.get_volume(volume_id)
@@ -979,6 +1042,144 @@ class OpenStackUtils:
             )
         return normalized
 
+    # ---------- 建机失败取证 / 换节点 ----------
+
+    @staticmethod
+    def _fault_to_text(fault: Any) -> str:
+        """把 Nova ``instance.fault`` 压成一段可检索文本。"""
+        if fault is None:
+            return ""
+        if isinstance(fault, dict):
+            parts = [
+                str(fault.get(key) or "")
+                for key in ("message", "details", "code")
+            ]
+            return " ".join(part for part in parts if part).strip()
+        to_dict = getattr(fault, "to_dict", None)
+        if callable(to_dict):
+            try:
+                return OpenStackUtils._fault_to_text(to_dict())
+            except Exception:  # noqa: BLE001 - 取不到就用 str()
+                pass
+        return str(fault).strip()
+
+    def get_server_fault(self, server_id: str) -> dict[str, Any]:
+        """读取实例 ``fault`` 字段（建机失败原因）；取不到返回空 dict。
+
+        Nova 把 ``wrap_instance_fault`` 捕获到的异常原文放在这里，是判断
+        "平台残留锁"还是"请求本身有错"最直接的一手材料。
+        """
+        if not server_id:
+            return {}
+        try:
+            server = self.conn.compute.get_server(server_id)
+        except Exception as exc:  # noqa: BLE001 - 查不到不是错误，交给调用方兜底
+            logging.debug("[MIGRATION] 读取实例 %s fault 失败：%s", server_id, exc)
+            return {}
+        fault = getattr(server, "fault", None)
+        if fault is None:
+            return {}
+        text = self._fault_to_text(fault)
+        result: dict[str, Any] = {"text": text}
+        if isinstance(fault, dict):
+            result["raw"] = dict(fault)
+        else:
+            to_dict = getattr(fault, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    result["raw"] = dict(to_dict() or {})
+                except Exception:  # noqa: BLE001
+                    result["raw"] = {}
+        return result
+
+    def server_host(self, server_id: str) -> str:
+        """实例所在计算节点 host 名（读不到返回空串）。"""
+        if not server_id:
+            return ""
+        try:
+            server = self.conn.compute.get_server(server_id)
+        except Exception as exc:  # noqa: BLE001
+            logging.debug("[MIGRATION] 读取实例 %s 所在节点失败：%s", server_id, exc)
+            return ""
+        for attr in ("compute_host", "host", "hypervisor_hostname"):
+            value = str(getattr(server, attr, "") or "").strip()
+            if value:
+                return value
+        return ""
+
+    @staticmethod
+    def _compute_node_unusable(record: Any) -> bool:
+        state = str(getattr(record, "state", "") or "").strip().lower()
+        status = str(getattr(record, "status", "") or "").strip().lower()
+        if state and state != "up":
+            return True
+        if status and status not in ("enabled", ""):
+            return True
+        return False
+
+    @staticmethod
+    def _compute_record_host(record: Any) -> str:
+        for attr in ("host", "hypervisor_hostname", "name"):
+            value = str(getattr(record, attr, "") or "").strip()
+            if value:
+                return value
+        return ""
+
+    @staticmethod
+    def _compute_record_zone(record: Any) -> str:
+        value = getattr(record, "availability_zone", None)
+        if value is None:
+            service = getattr(record, "service", None)
+            if isinstance(service, dict):
+                value = service.get("availability_zone")
+        return str(value or "").strip()
+
+    def list_compute_hosts(self, availability_zone: str = "") -> list[str]:
+        """列出指定 AZ 内可用于建机的计算节点 host；取不到返回空列表。
+
+        优先走 ``compute.services(binary="nova-compute")``，失败再退到
+        ``compute.hypervisors(details=True)``。两者都需要管理员权限；取不到时
+        上层回退为"不钉 host、交给 Nova 重新调度"，不影响主流程。
+        """
+        zone = str(availability_zone or "").strip()
+        matched: set[str] = set()
+        unknown_zone: set[str] = set()
+
+        def _collect(records: Any) -> None:
+            for record in records or []:
+                if self._compute_node_unusable(record):
+                    continue
+                host = self._compute_record_host(record)
+                if not host:
+                    continue
+                record_zone = self._compute_record_zone(record)
+                if zone and record_zone and record_zone != zone:
+                    continue
+                if zone and not record_zone:
+                    unknown_zone.add(host)
+                else:
+                    matched.add(host)
+
+        services = getattr(self.conn.compute, "services", None)
+        if callable(services):
+            try:
+                _collect(services(binary="nova-compute"))
+            except Exception as exc:  # noqa: BLE001 - 无权限/旧云时回退
+                logging.debug("[MIGRATION] 列举计算服务失败：%s", exc)
+        if not matched and not unknown_zone:
+            hypervisors = getattr(self.conn.compute, "hypervisors", None)
+            if callable(hypervisors):
+                try:
+                    try:
+                        _collect(hypervisors(details=True))
+                    except TypeError:
+                        _collect(hypervisors())
+                except Exception as exc:  # noqa: BLE001
+                    logging.debug("[MIGRATION] 列举 hypervisor 失败：%s", exc)
+        # 有明确属于该 AZ 的节点就只在这些节点里选；否则退而用"AZ 信息缺失"的
+        # 节点，避免把请求钉到别的 AZ 上直接失败。
+        return sorted(matched) if matched else sorted(unknown_zone)
+
     @staticmethod
     def list_accessible_projects(
         auth_args: dict[str, Any],
@@ -1616,6 +1817,72 @@ class OpenStackUtils:
             server_id=server_id, volume_id=volume_id
         )
 
+    def delete_volume_attachment_record(self, attachment_id: str) -> bool:
+        """删除 Cinder 里残留的 attachment 记录（持有实例已经不存在时用）。
+
+        走 Cinder 的 ``DELETE /attachments/{id}``（3.44+）；SDK 没有这个方法
+        或云侧拒绝时返回 False，由调用方给出人工处理提示——清理失败不该把
+        一次建机直接判死。
+        """
+        if not attachment_id:
+            return False
+        remover = getattr(self.conn.block_storage, "delete_attachment", None)
+        if not callable(remover):
+            return False
+        try:
+            remover(attachment_id)
+        except Exception as exc:  # noqa: BLE001 - 清不掉就交给人工
+            logging.warning(
+                "[MIGRATION] 清理残留 attachment 失败 id=%s: %s", attachment_id, exc
+            )
+            return False
+        logging.warning(
+            "[MIGRATION] 已清理残留 attachment id=%s（持有实例已不存在）",
+            attachment_id,
+        )
+        return True
+
+    def volume_attachments(self, volume_id: str) -> list[dict[str, str]]:
+        """卷当前挂在哪些实例上（Cinder 侧口径）。
+
+        只看 Nova 的 ``/servers/{id}/os-volume_attachments`` 会漏掉"实例已经
+        没了、attachment 还留着"的残留。建机前核对一遍，能挡住 Nova 因为卷
+        还在 in-use 而把实例打成 ERROR（中转机被强删、卸载竞态都会留下）。
+        """
+        volume = self.get_volume(volume_id)
+        raw: Any = getattr(volume, "attachments", None)
+        if raw is None:
+            to_dict = getattr(volume, "to_dict", None)
+            if callable(to_dict):
+                try:
+                    raw = (to_dict() or {}).get("attachments")
+                except Exception:  # noqa: BLE001 - 读不到按"没有 attachment"处理
+                    raw = None
+        entries: list[dict[str, str]] = []
+        for item in raw or []:
+            if not isinstance(item, dict):
+                to_dict = getattr(item, "to_dict", None)
+                if callable(to_dict):
+                    try:
+                        item = to_dict() or {}
+                    except Exception:  # noqa: BLE001
+                        item = {}
+                else:
+                    item = {
+                        key: getattr(item, key, "")
+                        for key in ("server_id", "device", "id", "attachment_id")
+                    }
+            entries.append(
+                {
+                    "server_id": str(item.get("server_id") or ""),
+                    "attachment_id": str(
+                        item.get("attachment_id") or item.get("id") or ""
+                    ),
+                    "device": str(item.get("device") or ""),
+                }
+            )
+        return entries
+
     def find_volume_attachment(self, server_id: str, volume_id: str) -> str | None:
         getter = getattr(self.conn.compute, "get_volume_attachment", None)
         if callable(getter):
@@ -1860,15 +2127,31 @@ class OpenStackUtils:
     def start_server(self, server_id: str):
         self.conn.compute.start_server(server_id)
 
-    def delete_server(self, server_id: str, *, force: bool = False) -> None:
-        """删除实例；force=True 走 Nova os-force_delete。
+    def delete_server(self, server_id: str, *, force: bool = True) -> None:
+        """删除实例；默认走 Nova os-force_delete 硬删。
 
-        这套环境配置了 ``reclaim_instance_interval=86400``，普通 delete 只是
-        软删除，实例和它的启动卷会滞留 24 小时；中转机是一次性资源，必须硬删。
+        软删除云（``nova.conf: reclaim_instance_interval > 0``）上的普通 delete
+        只把实例置为 ``SOFT_DELETED``：实例、启动卷、端口都会滞留整个回收窗口，
+        中转机/失败实例这类一次性资源会白占一天配额。因此默认硬删；个别云禁用
+        os-force_delete 策略时回退普通删除，并给出软删除提示，避免删除直接失败
+        把资源永久卡住。
         """
-        if force:
-            self.conn.compute.delete_server(server_id, force=True)
+        if not server_id:
             return
+        if force:
+            try:
+                self.conn.compute.delete_server(server_id, force=True)
+                return
+            except Exception as exc:  # noqa: BLE001 - 策略禁用/旧版本时回退普通删除
+                if self._is_not_found(exc):
+                    return
+                logging.warning(
+                    "[MIGRATION] 强删实例失败 server=%s（%s），回退普通删除；"
+                    "若该云启用了 reclaim_instance_interval 软删除，实例/启动卷/"
+                    "端口会滞留整个回收窗口，需人工确认是否手动回收",
+                    server_id,
+                    exc,
+                )
         self.conn.compute.delete_server(server_id)
 
     def wait_server_status(
@@ -1966,8 +2249,12 @@ class OpenStackUtils:
             if status == target:
                 return server
             if status in fail_states:
+                # 把 Nova 的 fault 原文带上：区分"平台残留锁"和"请求本身有错"
+                # 全靠它，只报一个 ERROR 状态排查成本极高。
+                fault_text = self._fault_to_text(getattr(server, "fault", None))
+                detail = f"：{fault_text}" if fault_text else ""
                 raise RuntimeError(
-                    f"VM {server_id} 状态异常: {status}（期望 {target}）"
+                    f"VM {server_id} 状态异常: {status}（期望 {target}）{detail}"
                 )
             if start_if_shutoff and status == "SHUTOFF" and not started:
                 # 只有云侧确实没有自动开机时才兜底启动，避免创建后立刻插队。

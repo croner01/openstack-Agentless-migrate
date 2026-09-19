@@ -1,5 +1,6 @@
 import concurrent.futures
 import logging
+import random
 import re
 import threading
 import time
@@ -15,6 +16,11 @@ from migration_planner import (
     override_key,
     resolve_port_ip,
     vm_channel,
+)
+
+from openstack_utils import (
+    is_platform_lock_error,
+    target_build_retry_jitter_default,
 )
 #: 单个卷最多重做几次基线全备：暂存卷被反复清掉时不能无限全量拷贝。
 MAX_BASELINE_RESEEDS = 2
@@ -441,26 +447,207 @@ class MigrationManager:
             self._mark_relay_disks_failed(vm, "仍有云盘未完成，已跳过目标 VM 创建")
             raise RuntimeError("仍有云盘未完成，已跳过目标 VM 创建")
 
-        self._set_phase(vm, VmStatus.CREATING_TARGET_BFV, "relay_creating_target_vm")
-        server = self.target_os.create_server_from_volumes(
-            name=f"{vm.name}-relay",
-            flavor_id=target_flavor_id,
-            port_ids=port_ids,
-            boot_volume_id=target_volume_ids[0],
-            data_volume_ids=target_volume_ids[1:],
-            availability_zone=vm.target_az,
-            admin_password=str(options.get("admin_password") or default_vm_pass),
-        )
-        vm.target_server_id = server.id
-        vm.created_resources.append({"type": "server", "id": server.id})
-        vm.target_network_ports = list(vm.target_network_ports or port_ids)
+        # 拷贝都成功了，但"卷/端口此刻能不能直接建机"是另一回事：上一轮失败
+        # 或进程中断留下的 in-use 目标卷、绑在残留实例上的端口，都会让 Nova 把
+        # 实例打成 ERROR（再花几小时拷贝之前无法发现）。这里提前处理：能自愈的
+        # 自动恢复，不能自愈的抛出可操作错误。
+        self._prepare_target_resources(vm, target_volume_ids, port_ids)
 
-        self._set_phase(vm, VmStatus.STARTING_TARGET, "starting_target")
-        # create 返回后实例可能还在 BUILD（甚至短暂 404），由云侧自动开机；
-        # 立刻调 os-start 只会撞 404/409，把一次成功的建机判成失败。
-        self.target_os.wait_server_booted(server.id)
+        self._create_relay_target_server(
+            vm,
+            options=options,
+            target_flavor_id=target_flavor_id,
+            target_volume_ids=target_volume_ids,
+            port_ids=port_ids,
+        )
         self._stop_target_if_requested(vm)
         self._set_phase(vm, VmStatus.VERIFYING, "verifying")
+
+    #: 目标端建机撞上"平台残留锁"时，最多换节点重试几次。
+    TARGET_BUILD_LOCK_RETRY_LIMIT = 1
+
+    def _create_relay_target_server(
+        self,
+        vm: VmTask,
+        *,
+        options: dict[str, Any],
+        target_flavor_id: str,
+        target_volume_ids: list[str],
+        port_ids: list[str],
+    ) -> None:
+        """用目标卷建中转机目标 VM；撞平台残留锁时换计算节点重试一次。
+
+        残留锁是宿主机本地的（etcdlock/qemu 锁还指向上一条实例），和建机请求
+        无关；原样重试大概率落回同一台机器，所以第二次显式钉到另一个 host。
+        """
+        attempts = self.TARGET_BUILD_LOCK_RETRY_LIMIT + 1
+        target_az = vm.target_az
+        failed_host = ""
+        for attempt in range(1, attempts + 1):
+            current_ports = list(vm.target_network_ports or port_ids)
+            self._set_phase(
+                vm, VmStatus.CREATING_TARGET_BFV, "relay_creating_target_vm"
+            )
+            server_id = ""
+            try:
+                server = self.target_os.create_server_from_volumes(
+                    name=f"{vm.name}-relay",
+                    flavor_id=target_flavor_id,
+                    port_ids=current_ports,
+                    boot_volume_id=target_volume_ids[0],
+                    data_volume_ids=target_volume_ids[1:],
+                    availability_zone=target_az,
+                    admin_password=str(
+                        options.get("admin_password") or default_vm_pass
+                    ),
+                )
+                server_id = self._as_id_text(getattr(server, "id", ""))
+                vm.target_server_id = server_id
+                vm.created_resources.append({"type": "server", "id": server_id})
+                vm.target_network_ports = current_ports
+
+                self._set_phase(vm, VmStatus.STARTING_TARGET, "starting_target")
+                # create 返回后实例可能还在 BUILD（甚至短暂 404），由云侧自动
+                # 开机；立刻调 os-start 只会撞 404/409，把成功的建机判失败。
+                self.target_os.wait_server_booted(server_id)
+                return
+            except Exception as exc:  # noqa: BLE001 - 需要判断能否换节点重试
+                if attempt >= attempts or not self._is_platform_lock_failure(
+                    vm, server_id, exc
+                ):
+                    raise
+                logging.warning(
+                    "[MIGRATION] VM %s 建机撞上平台残留锁（server=%s）：%s；"
+                    "硬删失败实例并换计算节点重试（%s/%s）",
+                    vm.name,
+                    server_id or "?",
+                    exc,
+                    attempt,
+                    self.TARGET_BUILD_LOCK_RETRY_LIMIT,
+                )
+                failed_host = self._target_server_host(server_id) or failed_host
+                self._discard_failed_target_server(vm, server_id)
+                # 失败实例强删后卷/端口可能还在释放，复用 preflight 等它们回到
+                # 可用状态；端口被重建时 vm.target_network_ports 会被同步更新。
+                self._prepare_target_resources(
+                    vm,
+                    target_volume_ids,
+                    list(vm.target_network_ports or port_ids),
+                )
+                target_az = self._pick_retry_target_az(vm, failed_host)
+                self._sleep_before_build_retry(vm)
+
+    def _is_platform_lock_failure(
+        self, vm: VmTask, server_id: str, exc: Exception
+    ) -> bool:
+        """建机失败是否属于"平台残留锁"（而非请求/资源本身有错）。"""
+        fault_text = ""
+        reader = getattr(self.target_os, "get_server_fault", None)
+        if callable(reader) and server_id:
+            try:
+                fault = reader(server_id)
+            except Exception as fault_exc:  # noqa: BLE001 - 取证失败不改变判定
+                logging.debug(
+                    "[MIGRATION] VM %s 读取实例 %s fault 失败：%s",
+                    vm.name,
+                    server_id,
+                    fault_exc,
+                )
+                fault = {}
+            if isinstance(fault, dict):
+                fault_text = str(fault.get("text") or "")
+            else:
+                fault_text = str(fault or "")
+        matched = is_platform_lock_error(str(exc), fault_text)
+        if matched:
+            logging.warning(
+                "[MIGRATION] VM %s 判定为平台残留锁：fault=%s",
+                vm.name,
+                fault_text or "（Nova 未返回 fault）",
+            )
+        return matched
+
+    def _discard_failed_target_server(self, vm: VmTask, server_id: str) -> None:
+        """重试前硬删失败实例，避免它继续占着目标卷/端口。"""
+        if not server_id:
+            return
+        try:
+            self.target_os.delete_server(server_id, force=True)
+        except Exception as exc:  # noqa: BLE001 - 删不掉也继续试，preflight 会兜底
+            logging.warning(
+                "[MIGRATION] 清理建机失败的实例 %s 失败：%s", server_id, exc
+            )
+        vm.created_resources = [
+            item
+            for item in (vm.created_resources or [])
+            if item != f"server:{server_id}"
+            and not (
+                isinstance(item, dict)
+                and item.get("type") == "server"
+                and self._as_id_text(item.get("id")) == server_id
+            )
+        ]
+        if self._as_id_text(vm.target_server_id) == server_id:
+            vm.target_server_id = ""
+
+    def _target_server_host(self, server_id: str) -> str:
+        getter = getattr(self.target_os, "server_host", None)
+        if not callable(getter) or not server_id:
+            return ""
+        try:
+            return str(getter(server_id) or "").strip()
+        except Exception as exc:  # noqa: BLE001 - 选不出节点就退回原 AZ
+            logging.debug("[MIGRATION] 读取失败实例所在节点失败：%s", exc)
+            return ""
+
+    def _pick_retry_target_az(self, vm: VmTask, exclude_host: str) -> str:
+        """挑一个不同的计算节点并钉住（``az:host``）；挑不到就退回原 AZ。"""
+        lister = getattr(self.target_os, "list_compute_hosts", None)
+        candidates: list[str] = []
+        if callable(lister):
+            try:
+                candidates = [
+                    str(item).strip()
+                    for item in (lister(vm.target_az) or [])
+                    if str(item or "").strip()
+                ]
+            except Exception as exc:  # noqa: BLE001 - 无权限就交给 Nova 调度
+                logging.debug("[MIGRATION] 列举计算节点失败：%s", exc)
+        for host in candidates:
+            if host and host != exclude_host:
+                logging.warning(
+                    "[MIGRATION] VM %s 重试建机改钉计算节点 %s:%s",
+                    vm.name,
+                    vm.target_az,
+                    host,
+                )
+                return f"{vm.target_az}:{host}"
+        logging.warning(
+            "[MIGRATION] VM %s 未选出不同的计算节点（候选=%s，排除=%s），"
+            "按原 AZ 交给 Nova 重新调度",
+            vm.name,
+            candidates or "无",
+            exclude_host or "无",
+        )
+        return vm.target_az
+
+    def _sleep_before_build_retry(self, vm: VmTask) -> float:
+        """重试前抖动一小段：错开并发重试，并给残留锁的 lease 一点过期时间。
+
+        只在重试路径调用；首次建机不 sleep，避免给所有正常迁移平白加延迟。
+        """
+        max_jitter = target_build_retry_jitter_default()
+        if max_jitter <= 0:
+            return 0.0
+        delay = random.uniform(0.0, float(max_jitter))
+        logging.info(
+            "[MIGRATION] VM %s 建机重试前抖动 %.1fs（上限 %.0fs）",
+            vm.name,
+            delay,
+            max_jitter,
+        )
+        time.sleep(delay)
+        return delay
 
     @staticmethod
     def _relay_disk(vm: VmTask, index: Any) -> dict[str, Any] | None:
@@ -471,6 +658,309 @@ class MigrationManager:
             return None
         disks = vm.relay_disks or []
         return disks[position] if 0 <= position < len(disks) else None
+
+    #: 建机前清理残留挂载的等待上限（秒）。卸载后卷通常几秒回到 available，
+    #: 给 5 分钟足够；等不到就按可操作错误收尾，不无限等。
+    TARGET_PREFLIGHT_DETACH_TIMEOUT = 300.0
+
+    #: 目标卷"等一会儿可能自愈"的状态：命中先等 available，等完还这样才判失败。
+    TARGET_VOLUME_TRANSIENT_STATES = frozenset(
+        {
+            "creating",
+            "attaching",
+            "detaching",
+            "in-use",
+            "in_use",
+            "reserved",
+            "restoring",
+            "uploading",
+        }
+    )
+
+    #: 明确没救的目标卷状态：直接给出人工处理提示。
+    TARGET_VOLUME_BROKEN_STATES = frozenset(
+        {"error", "error_deleting", "error_restoring", "error_extending", "deleting"}
+    )
+
+    def _prepare_target_resources(
+        self,
+        vm: VmTask,
+        target_volume_ids: list[str],
+        port_ids: list[str],
+    ) -> None:
+        """建机前把目标卷与端口恢复到"可以直接建机"的状态。
+
+        失败重跑与进程中断续跑都会走到这里：上一轮可能留下仍挂在（已回收的）
+        中转机或失败实例上的目标卷，以及绑在残留实例上的端口。这两类问题都要
+        等几小时拷贝之后才暴露，而 Nova 只回一句"状态异常: ERROR"；在这里处理
+        能把它们变成自动恢复或可操作报错。
+        """
+        for index, volume_id in enumerate(target_volume_ids):
+            self._prepare_target_volume(vm, volume_id, is_boot=index == 0)
+        for port_id in port_ids:
+            self._prepare_target_port(vm, port_id)
+
+    def _prepare_target_volume(
+        self, vm: VmTask, volume_id: str, *, is_boot: bool
+    ) -> None:
+        if not volume_id:
+            raise RuntimeError(f"VM {vm.name} 的目标卷 id 为空，无法建机；请重跑该盘")
+        try:
+            volume = self.target_os.get_volume(volume_id)
+        except Exception as exc:  # noqa: BLE001 - 卷都查不到就别硬建
+            raise RuntimeError(
+                f"目标卷 {volume_id} 查询失败：{exc}。该卷可能已被删除，"
+                "请重跑本 VM 让失败盘重新创建目标卷"
+            ) from exc
+        if volume is None:
+            raise RuntimeError(
+                f"目标卷 {volume_id} 不存在，请重跑本 VM 让失败盘重新创建目标卷"
+            )
+
+        attachments = self._target_volume_attachments(vm, volume_id)
+        if attachments:
+            self._clear_target_volume_attachments(vm, volume_id, attachments)
+
+        status = self._as_id_text(getattr(volume, "status", "")).lower()
+        if attachments or status in self.TARGET_VOLUME_TRANSIENT_STATES:
+            status = self._await_target_volume_available(vm, volume_id)
+        if (
+            status in self.TARGET_VOLUME_TRANSIENT_STATES
+            or status in self.TARGET_VOLUME_BROKEN_STATES
+        ):
+            raise RuntimeError(
+                f"目标卷 {volume_id} 状态为 {status}，仍被占用或不可用，无法建机。"
+                "请确认该卷已从上一轮的中转机/失败实例上卸载，再重跑本 VM；"
+                "已拷贝的目标卷会继续复用，不需要重新拷贝"
+            )
+        if status and status != "available":
+            # 厂商自定义状态交给 Nova 判断：这里只拦确定不行的，避免误伤。
+            logging.warning(
+                "[MIGRATION] 目标卷 %s 状态为 %s，非平台已知状态，交由 Nova 建机时判断",
+                volume_id,
+                status,
+            )
+        if is_boot:
+            self._ensure_target_volume_bootable(vm, volume_id, volume)
+
+    def _target_volume_attachments(
+        self, vm: VmTask, volume_id: str
+    ) -> list[dict[str, str]]:
+        """卷的 attachment 清单；读不到返回空（不因一次读失败拦住建机）。"""
+        getter = getattr(self.target_os, "volume_attachments", None)
+        if not callable(getter):
+            return []
+        try:
+            entries = getter(volume_id)
+        except Exception as exc:  # noqa: BLE001 - 读不到就交给 Nova 判断
+            logging.warning(
+                "[MIGRATION] VM %s 查询目标卷 %s 的挂载关系失败：%s",
+                vm.name,
+                volume_id,
+                exc,
+            )
+            return []
+        if not isinstance(entries, (list, tuple)):
+            return []
+        cleaned: list[dict[str, str]] = []
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            server_id = self._as_id_text(item.get("server_id"))
+            attachment_id = self._as_id_text(item.get("attachment_id"))
+            if not server_id and not attachment_id:
+                continue
+            cleaned.append(
+                {
+                    "server_id": server_id,
+                    "attachment_id": attachment_id,
+                    "device": self._as_id_text(item.get("device")),
+                }
+            )
+        return cleaned
+
+    def _clear_target_volume_attachments(
+        self, vm: VmTask, volume_id: str, attachments: list[dict[str, str]]
+    ) -> None:
+        """卸掉残留挂载：持有实例还在走 Nova，实例没了就清 Cinder 记录。"""
+        holders = "、".join(
+            f"{item['server_id'] or '未知实例'}"
+            + (f"（device={item['device']}）" if item["device"] else "")
+            for item in attachments
+        )
+        logging.warning(
+            "[MIGRATION] VM %s 的目标卷 %s 建机前仍挂在 %s 上，先卸载再建机",
+            vm.name,
+            volume_id,
+            holders,
+        )
+        for item in attachments:
+            server_id = item.get("server_id") or ""
+            if server_id and self._server_alive(server_id):
+                try:
+                    self.target_os.detach_volume(
+                        server_id=server_id, volume_id=volume_id
+                    )
+                    logging.warning(
+                        "[MIGRATION] 目标卷 %s 已下发卸载 server=%s",
+                        volume_id,
+                        server_id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 等不到 available 才判死
+                    logging.warning(
+                        "[MIGRATION] 目标卷 %s 卸载失败 server=%s：%s",
+                        volume_id,
+                        server_id,
+                        exc,
+                    )
+                continue
+            cleaner = getattr(
+                self.target_os, "delete_volume_attachment_record", None
+            )
+            if callable(cleaner) and cleaner(item.get("attachment_id") or ""):
+                continue
+            logging.warning(
+                "[MIGRATION] 目标卷 %s 的残留 attachment 无法自动清理"
+                "（持有实例 %s 已不存在）",
+                volume_id,
+                server_id or "未知",
+            )
+
+    def _await_target_volume_available(self, vm: VmTask, volume_id: str) -> str:
+        """等卷回到 available；超时只记日志，最终状态由调用方判定并报错。"""
+        try:
+            self.target_os.wait_volume_status(
+                volume_id,
+                target="available",
+                timeout=self.TARGET_PREFLIGHT_DETACH_TIMEOUT,
+                context=f"（建机前等待目标卷 {volume_id} 可用）",
+            )
+        except Exception as exc:  # noqa: BLE001 - 报错信息由上层按状态给出
+            logging.warning(
+                "[MIGRATION] VM %s 等待目标卷 %s 回到 available 失败：%s",
+                vm.name,
+                volume_id,
+                exc,
+            )
+        try:
+            volume = self.target_os.get_volume(volume_id)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[MIGRATION] 复查目标卷 %s 状态失败：%s", volume_id, exc)
+            return ""
+        return self._as_id_text(getattr(volume, "status", "")).lower()
+
+    def _ensure_target_volume_bootable(
+        self, vm: VmTask, volume_id: str, volume: Any
+    ) -> None:
+        """系统盘建机前补一次 bootable：漏了会让 Nova 直接 400 拒建。"""
+        if getattr(volume, "bootable", True) is not False:
+            return
+        try:
+            self.target_os.set_volume_bootable(volume_id, True)
+            logging.warning(
+                "[MIGRATION] VM %s 系统盘 %s 建机前补置 bootable", vm.name, volume_id
+            )
+        except Exception as exc:  # noqa: BLE001 - 置位失败让云侧在建机时给出报错
+            logging.warning("[MIGRATION] 目标卷 %s 置 bootable 失败：%s", volume_id, exc)
+
+    def _prepare_target_port(self, vm: VmTask, port_id: str) -> None:
+        """端口必须没有被实例占用：Nova 建机遇到已绑定的端口会直接失败。"""
+        if not port_id:
+            return
+        try:
+            port = self.target_os.get_port(port_id)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"目标端口 {port_id} 查询失败：{exc}；请重跑本 VM 重建端口后再建机"
+            ) from exc
+        if port is None:
+            raise RuntimeError(f"目标端口 {port_id} 不存在，请重跑本 VM 重建端口")
+        device_id = self._as_id_text(getattr(port, "device_id", ""))
+        host_id = self._as_id_text(getattr(port, "binding_host_id", ""))
+        if not device_id and not host_id:
+            return
+        if device_id and not self._server_alive(device_id):
+            # 绑定指向已经删除的实例：Neutron 不会自己解绑，Nova 拿它建机必失败；
+            # 端口本来就是本平台建的，直接重建一个同网段同 IP 的。
+            self._recreate_target_port(vm, port_id, port)
+            return
+        holder = f"实例 {device_id}" if device_id else f"计算节点 {host_id}"
+        hint = f"（openstack server delete {device_id}）" if device_id else ""
+        raise RuntimeError(
+            f"目标端口 {port_id} 仍被{holder}占用（上一轮失败实例或中转机残留）。"
+            f"Nova 用已绑定的端口建机会失败，请先在目标云删除该实例{hint}，"
+            "再重跑本 VM；已拷贝的目标卷会继续复用，不需要重新拷贝"
+        )
+
+    def _recreate_target_port(self, vm: VmTask, port_id: str, port: Any) -> None:
+        network_id = self._as_id_text(getattr(port, "network_id", ""))
+        subnet_id, ip_address = self._port_fixed_ip(port)
+        if not network_id or not subnet_id:
+            raise RuntimeError(
+                f"目标端口 {port_id} 的绑定实例已不存在，但读不到它的网络/子网信息，"
+                "无法自动重建；请手动删除该端口后重跑本 VM"
+            )
+        logging.warning(
+            "[MIGRATION] VM %s 目标端口 %s 的绑定实例已不存在，重建端口（保留 %s）",
+            vm.name,
+            port_id,
+            ip_address or "同子网自动分配 IP",
+        )
+        try:
+            self.target_os.delete_port(port_id)
+            new_port = self.target_os.create_port_with_fixed_ip(
+                network_id=network_id,
+                subnet_id=subnet_id,
+                fixed_ip=ip_address or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - 建不出来要给出可操作提示
+            raise RuntimeError(
+                f"目标端口 {port_id} 重建失败：{exc}。请手动清理该端口后重跑本 VM"
+            ) from exc
+        new_id = self._as_id_text(getattr(new_port, "id", ""))
+        if not new_id:
+            raise RuntimeError(f"目标端口 {port_id} 重建后未拿到端口 id，请检查目标网络")
+        vm.target_network_ports = [
+            new_id if str(item) == port_id else str(item)
+            for item in (vm.target_network_ports or [])
+        ]
+        for index, resource in enumerate(vm.created_resources):
+            if isinstance(resource, str) and resource == f"port:{port_id}":
+                vm.created_resources[index] = f"port:{new_id}"
+        self._persist()
+
+    def _server_alive(self, server_id: str) -> bool:
+        """实例还在不在；查询异常按"还在"处理（宁可报人工处理也不误清理）。"""
+        checker = getattr(self.target_os, "server_exists", None)
+        if not callable(checker):
+            return True
+        try:
+            return bool(checker(server_id))
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("[MIGRATION] 查询实例 %s 是否存在失败：%s", server_id, exc)
+            return True
+
+    @staticmethod
+    def _as_id_text(value: Any) -> str:
+        """只认字符串：SDK/测试替身上 duck-typing 出来的属性不算数。"""
+        return value.strip() if isinstance(value, str) else ""
+
+    @staticmethod
+    def _port_fixed_ip(port: Any) -> tuple[str, str]:
+        """取端口的 (子网 id, IPv4)；读不到返回空串。"""
+        fixed_ips = getattr(port, "fixed_ips", None)
+        if not isinstance(fixed_ips, (list, tuple)):
+            return "", ""
+        for entry in fixed_ips:
+            if isinstance(entry, dict):
+                ip_address = entry.get("ip_address")
+                subnet_id = entry.get("subnet_id")
+            else:
+                ip_address = getattr(entry, "ip_address", None)
+                subnet_id = getattr(entry, "subnet_id", None)
+            if isinstance(ip_address, str) and ":" not in ip_address:
+                return (subnet_id if isinstance(subnet_id, str) else ""), ip_address
+        return "", ""
 
     @staticmethod
     def _mark_relay_disks_failed(vm: VmTask, error: str) -> None:

@@ -235,12 +235,16 @@ class JobManager:
     def resume(
         self, job_id: str, vm_names: list[str] | None = None
     ) -> MigrationJob:
-        """把被进程退出打断的作业复位为可执行，返回作业对象。
+        """把未完成的 VM 复位为可执行，返回作业对象。
+
+        覆盖两种场景：作业被进程退出打断，以及中转机通道"拷贝都成功、建目标
+        机失败"（Nova 建机 ERROR 之后卷还在，重跑不必再拷几小时）。两者都沿用
+        同一个作业，``relay_disks`` 一律保留——续跑靠它 + 台账偏移复用已写入
+        的目标卷和已派生的拷贝源。
 
         只重置要重跑的 VM：已成功的 VM 保持原样（它们的目标机/卷已经就绪），
-        用户取消的 VM 不动（取消是明确意图）。VM 上的 ``relay_disks`` 一律保留，
-        续跑靠它 + 台账偏移复用已写入的目标卷和已派生的拷贝源。
-        校验不过时抛 ``ValueError``（消息可直接回给用户）。
+        用户取消的 VM 不动（取消是明确意图）。校验不过时抛 ``ValueError``
+        （消息可直接回给用户）。
         """
         wanted = {str(name) for name in (vm_names or []) if str(name)}
         with self._lock:
@@ -250,15 +254,21 @@ class JobManager:
             thread = self._workers.get(job_id)
             if thread is not None and thread.is_alive():
                 raise ValueError("作业仍在运行，不需要续跑")
-            if not job.interrupted:
-                raise ValueError("该作业不是被进程中断打断的，请用「调整参数重新提交」")
             candidates = [
                 vm
                 for vm in job.resumable_vms()
                 if not wanted or vm.name in wanted
             ]
             if not candidates:
-                raise ValueError("这个作业没有需要续跑的 VM")
+                if job.interrupted:
+                    raise ValueError("这个作业没有需要续跑的 VM")
+                raise ValueError(
+                    "这个作业没有失败/未完成的 VM 可以重跑，请用「调整参数重新提交」"
+                )
+            if not job.interrupted and not any(vm.started_at for vm in candidates):
+                # 一台都没跑过的作业（例如提交后线程没起来）重跑等于重新起一套，
+                # 让用户走「调整参数重新提交」更清楚。
+                raise ValueError("这个作业没有跑过的 VM 可以重跑，请用「调整参数重新提交」")
             for vm in candidates:
                 vm.status = VmStatus.QUEUED
                 vm.set_phase("queued")
@@ -274,7 +284,7 @@ class JobManager:
             job.error = None
         self._save()
         logging.warning(
-            "[MIGRATION] 作业 %s 续跑（第 %s 次）：重新执行 %s 台 VM（%s），"
+            "[MIGRATION] 作业 %s 续跑/重跑（第 %s 次）：重新执行 %s 台 VM（%s），"
             "已完成的盘与目标卷继续复用",
             job_id,
             job.resume_count,
