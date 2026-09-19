@@ -92,7 +92,10 @@ class DiskReleaseApiTest(unittest.TestCase):
         )
 
         self.assertEqual(resp.status_code, 409)
-        self.assertIn("已随任务回收", resp.get_json()["error"])
+        # 进程重启后中间卷并不会被删：旧文案说"已随任务回收"会把用户引到错误的
+        # 结论（以为资源已经清掉，其实是还要续跑/人工释放）。
+        self.assertIn("不会因为进程重启被删除", resp.get_json()["error"])
+        self.assertIn("继续未完成的盘", resp.get_json()["error"])
 
     def test_release_unknown_vm_is_404(self):
         resp = self.client.post(

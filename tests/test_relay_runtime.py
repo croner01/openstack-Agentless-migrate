@@ -750,6 +750,56 @@ class ReaperActiveJobsWiringTest(unittest.TestCase):
 
         self.assertNotIn("job-live", runtime.reaper._live_jobs())
 
+    def test_reaper_protects_interrupted_jobs_from_extra_provider(self):
+        """Pod 重启后被中断、等待续跑的作业也算活作业：它们的台账记录不能被删。"""
+        config = mock.MagicMock()
+        config.platform_url = "https://platform.example.com"
+        config.token_ttl = 3600
+        config.source = PoolConfig(size=1, image="i", flavor="f", az="az1", network="n")
+        config.target = PoolConfig(size=1, image="i", flavor="f", az="az2", network="n")
+        config.rate_limit_bytes_per_sec = 0.0
+        config.chunk_size = 4 * 1024 * 1024
+        config.ready_timeout = 5.0
+        config.result_timeout = 0.0
+        runtime = RelayRuntime(
+            config=config,
+            source_os=mock.MagicMock(),
+            target_os=mock.MagicMock(),
+            state=mock.MagicMock(),
+            ledger=mock.MagicMock(),
+            job_id="job-interrupted",
+            extra_live_jobs=lambda: {"job-interrupted"},
+        )
+
+        self.assertIn("job-interrupted", runtime.reaper._live_jobs())
+
+    def test_reaper_skips_cleanup_when_extra_provider_fails(self):
+        """补充来源读不出来时必须"判断不了=不清理"，绝不能当成没有活作业。"""
+        config = mock.MagicMock()
+        config.platform_url = "https://platform.example.com"
+        config.token_ttl = 3600
+        config.source = PoolConfig(size=1, image="i", flavor="f", az="az1", network="n")
+        config.target = PoolConfig(size=1, image="i", flavor="f", az="az2", network="n")
+        config.rate_limit_bytes_per_sec = 0.0
+        config.chunk_size = 4 * 1024 * 1024
+        config.ready_timeout = 5.0
+        config.result_timeout = 0.0
+
+        def boom():
+            raise RuntimeError("状态文件读不出来")
+
+        runtime = RelayRuntime(
+            config=config,
+            source_os=mock.MagicMock(),
+            target_os=mock.MagicMock(),
+            state=mock.MagicMock(),
+            ledger=mock.MagicMock(),
+            job_id="job-1",
+            extra_live_jobs=boom,
+        )
+
+        self.assertIsNone(runtime.reaper._live_jobs())
+
 
 class RuntimeRegistryTest(unittest.TestCase):
     def test_register_get_and_drop(self):

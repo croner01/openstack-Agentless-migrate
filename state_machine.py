@@ -308,19 +308,43 @@ class MigrationJob:
     status: JobStatus = JobStatus.RUNNING
     error: str | None = None
     cancelled: bool = False
+    #: 上次运行被进程退出/Pod 重启打断。重启收敛时置位，作业本身仍按 FAILED
+    #: 展示，但可以点「继续未完成的盘」原地续跑：保住 job_id 才能继续复用
+    #: 台账偏移、派生卷与已写入的目标卷（换新作业等于全部重来）。
+    interrupted: bool = False
+    interrupted_at: str | None = None
+    #: 已经续跑过几次：每次「继续」+1，用于审计"重启到底打断了几轮"。
+    resume_count: int = 0
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     vms: list[VmTask] = field(default_factory=list)
 
+    #: 不再需要处理的 VM 终态：续跑只针对这些之外的 VM。
+    TERMINAL_VM_STATUSES = (
+        VmStatus.SUCCESS,
+        VmStatus.FAILED,
+        VmStatus.PREFLIGHT_FAILED,
+        VmStatus.CANCELLED,
+    )
+
+    def unfinished_vms(self) -> list[VmTask]:
+        """还没落终态的 VM。"""
+        return [vm for vm in self.vms if vm.status not in self.TERMINAL_VM_STATUSES]
+
+    def resumable_vms(self) -> list[VmTask]:
+        """续跑要重新执行的 VM：失败/中断的都要重做，用户取消的不动。"""
+        return [
+            vm
+            for vm in self.vms
+            if vm.status
+            not in (VmStatus.SUCCESS, VmStatus.PREFLIGHT_FAILED, VmStatus.CANCELLED)
+        ]
+
     def refresh_status(self) -> str:
-        terminal = {
-            VmStatus.SUCCESS,
-            VmStatus.FAILED,
-            VmStatus.PREFLIGHT_FAILED,
-            VmStatus.CANCELLED,
-        }
-        if self.vms and all(vm.status in terminal for vm in self.vms):
+        if self.vms and all(
+            vm.status in self.TERMINAL_VM_STATUSES for vm in self.vms
+        ):
             self.status = (
                 JobStatus.CANCELLED
                 if any(vm.status == VmStatus.CANCELLED for vm in self.vms)
@@ -334,6 +358,9 @@ class MigrationJob:
             "status": self.status.value,
             "error": self.error,
             "cancelled": self.cancelled,
+            "interrupted": self.interrupted,
+            "interrupted_at": self.interrupted_at,
+            "resume_count": self.resume_count,
             "created_at": self.created_at,
             "vms": [vm.to_dict() for vm in self.vms],
         }
@@ -345,6 +372,9 @@ class MigrationJob:
             status=JobStatus(data.get("status") or JobStatus.RUNNING.value),
             error=data.get("error"),
             cancelled=bool(data.get("cancelled")),
+            interrupted=bool(data.get("interrupted")),
+            interrupted_at=data.get("interrupted_at"),
+            resume_count=int(data.get("resume_count") or 0),
             created_at=data.get("created_at") or "",
             vms=[VmTask.from_dict(vm) for vm in data.get("vms") or []],
         )

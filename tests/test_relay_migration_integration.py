@@ -154,6 +154,69 @@ class RelayMigrationIntegrationTest(unittest.TestCase):
         self.assertTrue(ledger.get("job-1", "vol-s1").copied_bytes)
 
 
+class TargetPortResumeTest(unittest.TestCase):
+    """续跑复用目标端口：重建端口会每跑一次多留一批孤儿端口占配额。"""
+
+    def setUp(self):
+        from migration_manager import MigrationManager
+        from state_machine import MigrationMode, VmTask
+
+        self.source_os = mock.MagicMock()
+        self.target_os = mock.MagicMock()
+        self.manager = MigrationManager(
+            source_os=self.source_os,
+            target_os=self.target_os,
+            ceph_utils=mock.MagicMock(),
+        )
+        self.vm = VmTask(name="vm-1", target_az="az2", mode=MigrationMode.FULL)
+        self.vm.source_server_id = "srv-src"
+        self.manager._vm_network_overrides = {
+            "srv-src": [
+                {
+                    "source_network": "net-a",
+                    "target_network": "net-t",
+                    "target_subnet": "sub-t",
+                }
+            ]
+        }
+        self.source_os.get_server_addresses.return_value = {
+            "net-a": [{"addr": "10.0.0.5", "version": 4, "type": "fixed"}]
+        }
+        self.target_os.find_network.return_value = mock.Mock(id="net-t")
+        self.target_os.find_subnet.return_value = mock.Mock(
+            id="sub-t", cidr="10.9.0.0/24"
+        )
+        self.target_os.create_port_with_fixed_ip.return_value = mock.Mock(
+            id="port-new"
+        )
+
+    def test_existing_ports_are_reused(self):
+        self.vm.target_network_ports = ["port-1"]
+        self.target_os.get_port.return_value = mock.Mock(id="port-1")
+
+        ports = self.manager._create_target_ports(self.vm)
+
+        self.assertEqual(ports, ["port-1"])
+        self.target_os.create_port_with_fixed_ip.assert_not_called()
+
+    def test_deleted_port_is_recreated(self):
+        """上一轮的端口被删掉时必须重建，否则建机会以"端口不存在"失败。"""
+        self.vm.target_network_ports = ["port-gone"]
+        self.target_os.get_port.side_effect = RuntimeError("404 Not Found")
+
+        ports = self.manager._create_target_ports(self.vm)
+
+        self.assertEqual(ports, ["port-new"])
+        self.target_os.create_port_with_fixed_ip.assert_called_once()
+        self.assertEqual(self.vm.target_network_ports, ["port-gone", "port-new"])
+
+    def test_fresh_vm_creates_ports_without_lookup(self):
+        ports = self.manager._create_target_ports(self.vm)
+
+        self.assertEqual(ports, ["port-new"])
+        self.target_os.get_port.assert_not_called()
+
+
 class RelayPathBranchTest(unittest.TestCase):
     def setUp(self):
         from migration_manager import MigrationManager
@@ -230,6 +293,94 @@ class RelayPathBranchTest(unittest.TestCase):
         self.manager.target_os.wait_server_booted.assert_called_once_with("srv-tgt")
         self.manager.target_os.start_server.assert_not_called()
         self.assertEqual(self.vm.target_server_id, "srv-tgt")
+
+    def test_resume_reuses_completed_disk_and_pending_target_volume(self):
+        """续跑：已成功的盘直接沿用，失败的盘带着目标卷重做（续传靠台账偏移）。"""
+        self.vm.relay_disks = [
+            {
+                "volume_id": "vol-s1", "size": 40, "role": "boot",
+                "status": "success", "target_volume_id": "vol-t0", "error": "",
+            },
+            {
+                "volume_id": "vol-s2", "size": 20, "role": "data",
+                "status": "failed", "target_volume_id": "vol-t1",
+                "error": "挂载失败", "retained_until": 0.0, "retain_reason": "",
+            },
+        ]
+        self.mover.target_volume_reusable.return_value = True
+        self.mover.prepare.side_effect = None
+        self.mover.prepare.return_value = mock.Mock(index=1, target_volume_id="vol-t1")
+        self.mover.transfer.side_effect = None
+        self.mover.transfer.return_value = {
+            "target_volume_id": "vol-t1", "size": 20, "source_volume_id": "vol-s2",
+        }
+
+        self.manager._migrate_vm_inner(
+            self.vm,
+            {
+                "job_id": "job-1",
+                "data_channel": "relay",
+                "relay_mover_factory": self.mover_factory,
+            },
+        )
+
+        # 已完成的系统盘不再重新打快照派生，只补做失败的那块。
+        self.assertEqual(self.mover.prepare.call_count, 1)
+        prepare_kwargs = self.mover.prepare.call_args.kwargs
+        self.assertEqual(prepare_kwargs["index"], 1)
+        self.assertEqual(prepare_kwargs["reuse_target_volume_id"], "vol-t1")
+        self.assertEqual(self.mover.transfer.call_count, 1)
+        kwargs = self.manager.target_os.create_server_from_volumes.call_args.kwargs
+        self.assertEqual(kwargs["boot_volume_id"], "vol-t0")
+        self.assertEqual(kwargs["data_volume_ids"], ["vol-t1"])
+        self.assertEqual(
+            [disk["status"] for disk in self.vm.relay_disks], ["success", "success"]
+        )
+
+    def test_resume_redoes_disk_when_carried_target_volume_is_gone(self):
+        """沿用前必须校验目标卷还在：云上被删了就要重做，不能建出一台缺盘机器。"""
+        self.vm.relay_disks = [
+            {
+                "volume_id": "vol-s1", "size": 40, "role": "boot",
+                "status": "success", "target_volume_id": "vol-t0", "error": "",
+            },
+            {
+                "volume_id": "vol-s2", "size": 20, "role": "data",
+                "status": "success", "target_volume_id": "vol-t1", "error": "",
+            },
+        ]
+        self.mover.target_volume_reusable.return_value = False
+
+        self.manager._migrate_vm_inner(
+            self.vm,
+            {
+                "job_id": "job-1",
+                "data_channel": "relay",
+                "relay_mover_factory": self.mover_factory,
+            },
+        )
+
+        self.assertEqual(self.mover.prepare.call_count, 2)
+        self.assertEqual(
+            [call.kwargs["reuse_target_volume_id"] for call in self.mover.prepare.call_args_list],
+            ["vol-t0", "vol-t1"],
+        )
+
+    def test_fresh_run_does_not_reuse_anything(self):
+        """全新作业（没有上次结果）不能凭空空复用目标卷。"""
+        self.manager._migrate_vm_inner(
+            self.vm,
+            {
+                "job_id": "job-1",
+                "data_channel": "relay",
+                "relay_mover_factory": self.mover_factory,
+            },
+        )
+
+        self.assertEqual(
+            [call.kwargs["reuse_target_volume_id"] for call in self.mover.prepare.call_args_list],
+            ["", ""],
+        )
 
     def test_relay_path_stops_source_before_copying(self):
         order = []

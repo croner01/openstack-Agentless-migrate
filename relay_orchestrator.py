@@ -600,6 +600,15 @@ class RelayVolumeMover:
             return False
         return True
 
+    def target_volume_reusable(self, volume_id: str, size: int) -> bool:
+        """目标卷此刻是否还能沿用（续跑时跳过已完成的盘用）。
+
+        作业被进程退出打断后重跑同一台 VM 时，已成功的盘数据是完整的，只要
+        卷还在就直接沿用；云上被删掉/状态异常时必须让调用方重做，否则续跑会
+        建成一台缺盘的机器。
+        """
+        return self._target_volume_reusable(volume_id, int(size or 0))
+
     def _retain_copy(
         self,
         record: Any,

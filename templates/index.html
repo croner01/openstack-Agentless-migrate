@@ -581,6 +581,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                     </div>
                     <div style="display:flex;gap:10px">
                         <button class="btn btn-sm" id="job-diag-btn">诊断卡点</button>
+                        <button class="btn btn-sm btn-primary" id="job-resume-btn" style="display:none">继续未完成的盘</button>
                         <button class="btn btn-sm" id="job-resubmit-btn" style="display:none">调整参数重新提交</button>
                         <button class="btn btn-sm" id="job-cancel-btn">取消作业</button>
                         <button class="btn btn-sm btn-danger-ghost" id="job-delete-btn">删除</button>
@@ -1340,6 +1341,9 @@ const state = {
     relayPayload: null,
     wizStep: 1,
     lastSubmit: null,
+    //: 非空表示当前向导内容是用来「续跑」这个被进程中断的作业（沿用同一个
+    //: job_id，从而复用台账偏移/派生卷/已写入的目标卷），而不是新建作业。
+    resumeJobId: null,
     //: 向导里是否有"用户编辑过但还没提交"的内容。只是回放过作业参数、或纯粹
     //: 浏览清单都不算，避免点「新建迁移」时对着没动过的旧内容弹确认框。
     wizardDirty: false,
@@ -1667,6 +1671,7 @@ function resetWizard() {
     state.wizardDirty = false;
     state.wizardOriginJobId = null;
     state.wizardOriginJobStatus = null;
+    state.resumeJobId = null;
     setPreviewRows([]);
     state.sourceServers = [];
     state.sourceServersNextMarker = null;
@@ -1817,7 +1822,7 @@ async function fetchSubmitSnapshot(jobId) {
 async function restoreLastSubmit() {
     const job = state.currentJob;
     const snapshot = await fetchSubmitSnapshot(job && job.id);
-    if (!snapshot) return;
+    if (!snapshot) return false;
     const fromServer = !(state.lastSubmit && state.lastSubmit.jobId === (job && job.id));
     resetWizard();
     applyScheme(snapshot.scheme || 'rbd_full');
@@ -1846,6 +1851,25 @@ async function restoreLastSubmit() {
             : '已载入上次提交的参数（沿用上次验证的目录），修改后可直接重新提交',
         'success'
     );
+    return true;
+}
+
+/* 续跑被进程中断的作业：回放原参数 → 补填口令 → 提交到 /resume。
+   必须沿用同一个 job_id：台账偏移、已派生的拷贝卷、已写入数据的目标卷都在
+   原作业名下，换新作业等于全部重来（大容量盘重新打快照要几小时）。 */
+async function resumeInterruptedJob() {
+    const job = state.currentJob;
+    if (!job || !job.interrupted) return;
+    // 回放失败（服务器没存过这个作业的提交参数）时不能续跑：续跑复用作业里的
+    // VM 清单，但向导里停着别的清单，确认弹窗会报出错误的台数与参数。
+    if (!(await restoreLastSubmit())) {
+        toast('服务器没有保存这个作业的提交参数，无法续跑；请用「调整参数重新提交」', 'error');
+        return;
+    }
+    // resetWizard() 在 restoreLastSubmit 里跑过，标记必须在它之后再置位。
+    state.resumeJobId = job.id;
+    toast('已回放原作业参数。补填口令后点「开始迁移」即续跑原作业，'
+        + '已完成的盘与目标卷会继续复用', 'success');
 }
 
 /* ═══════════ 环境档案：向导下拉 + 档案页 ═══════════ */
@@ -3561,6 +3585,11 @@ function applyBulkToSelected() {
 
 /* 重新提交时的说明：本次只新建作业，原作业（状态/记录）一律不动。 */
 function originJobNotice() {
+    if (state.resumeJobId) {
+        return '<li>本次是<b>续跑原作业</b> <b class="mono">' + escapeHtml(state.resumeJobId) + '</b>：'
+            + '沿用同一份台账，已完成的盘、已写入数据的目标卷与拷贝断点都会复用；'
+            + '已成功的 VM 不会重跑，其余 VM 从中断处继续。</li>';
+    }
     if (!state.wizardOriginJobId) return '';
     const id = escapeHtml(state.wizardOriginJobId);
     if (state.wizardOriginJobStatus === 'running') {
@@ -3732,17 +3761,23 @@ async function startMigration() {
 
         const btn = $('#start-migration');
         btn.disabled = true;
+        // 续跑走 /resume：沿用原作业（台账偏移/派生卷/已写入的目标卷都复用），
+        // 其余情况才是新建作业。
+        const resumeId = state.resumeJobId;
         try {
-            const res = await fetch('/api/migrate', { method: 'POST', body: data });
+            const url = resumeId
+                ? '/api/jobs/' + encodeURIComponent(resumeId) + '/resume'
+                : '/api/migrate';
+            const res = await fetch(url, { method: 'POST', body: data });
             const json = await res.json();
-            if (!json.ok) throw new Error(json.error || '启动失败');
-            toast('任务已提交：' + json.job_id, 'success');
+            if (!json.ok) throw new Error(json.error || (resumeId ? '续跑失败' : '启动失败'));
+            toast(resumeId ? ('已续跑作业：' + json.job_id) : ('任务已提交：' + json.job_id), 'success');
             snapshot.jobId = json.job_id;
             state.lastSubmit = snapshot;
             resetWizard();
             nav('job', json.job_id);
         } catch (err) {
-            toast('迁移启动失败：' + err.message, 'error');
+            toast((resumeId ? '续跑失败：' : '迁移启动失败：') + err.message, 'error');
         } finally {
             btn.disabled = false;
         }
@@ -3998,6 +4033,15 @@ function renderJob(job) {
         // 只要作业还在就保留入口：参数优先用浏览器内存里的快照，没有就回
         // 服务器取作业提交时保存的那份（刷新/换浏览器后按钮不会再消失）。
         resubmitBtn.style.display = '';
+    }
+    const resumeBtn = $('#job-resume-btn');
+    if (resumeBtn) {
+        // 只在"上次运行被进程退出/Pod 重启打断"时出现：续跑沿用同一个作业，
+        // 能复用台账偏移、派生卷和已写入的目标卷，比重新提交省几小时。
+        resumeBtn.style.display = job.interrupted ? '' : 'none';
+        resumeBtn.title = job.interrupted
+            ? '沿用原作业续跑未完成的盘（已续跑 ' + (job.resume_count || 0) + ' 次）'
+            : '';
     }
 
     renderLifecycle(job);
@@ -6221,6 +6265,8 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#job-delete-btn').addEventListener('click', () => { if (state.jobId) openJobDeleteConfirm(state.jobId); });
     $('#job-diag-btn').addEventListener('click', jobDiagnose);
     $('#job-resubmit-btn').addEventListener('click', restoreLastSubmit);
+    const resumeBtn = $('#job-resume-btn');
+    if (resumeBtn) resumeBtn.addEventListener('click', resumeInterruptedJob);
 
     // 设置
     initThemeToggle();

@@ -538,6 +538,7 @@ class RelayRuntime:
         scheduler: Any = None,
         scheduler_factory: Any = None,
         should_stop: Callable[[], bool] | None = None,
+        extra_live_jobs: Callable[[], set[str]] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.config = config
@@ -551,6 +552,9 @@ class RelayRuntime:
         self.scheduler_factory = scheduler_factory
         # 卷/快照等待默认不限时，必须能感知用户取消，否则工作线程会一直挂着。
         self.should_stop = should_stop or (lambda: False)
+        #: 进程内活跃作业之外的"还在用中间产物"的作业（进程重启后被中断、等待
+        #: 续跑的作业）。没有它，重启后对账会把别人在途的派生卷当孤儿删掉。
+        self.extra_live_jobs = extra_live_jobs
         self.clock = clock
         self._progress_samples: dict[str, tuple[float, int, float | None]] = {}
         self._progress_percent: dict[str, float] = {}
@@ -622,8 +626,19 @@ class RelayRuntime:
             # 对账只回收"没有活作业认领"的残留：本进程里还在跑的作业，它的
             # 卷就算几小时不刷新 updated_at 也归它自己的线程收拾，绝不能被
             # 巡检当孤儿删掉（否则后续挂载会 404 Volume not found）。
-            active_jobs=lambda: set(_RUNTIMES),
+            active_jobs=self.live_job_ids,
         )
+
+    def live_job_ids(self) -> set[str]:
+        """对账认可"活作业"的作业集合：本进程在跑的 + 调用方补充的。
+
+        读不到补充来源时直接抛错：``RelayReaper`` 会把异常当成"判断不了"，
+        本轮什么都不删（宁可不清理，也不能删掉在途卷）。
+        """
+        live = set(_RUNTIMES)
+        if self.extra_live_jobs is not None:
+            live |= {str(item) for item in (self.extra_live_jobs() or ())}
+        return live
 
     def _token(self, job_id: str, role: str) -> str:
         return issue_token(

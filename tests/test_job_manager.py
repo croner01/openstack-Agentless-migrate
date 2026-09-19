@@ -7,6 +7,7 @@ import subprocess
 import threading
 import tempfile
 import time
+from datetime import datetime, timezone
 from unittest import mock
 
 import job_manager
@@ -826,6 +827,146 @@ class JobCancelDeleteTest(unittest.TestCase):
 
         self.assertIsNone(self.manager.get("job-1"))
         self.assertIsNotNone(self.manager.get("job-2"))
+
+
+class JobResumeTest(unittest.TestCase):
+    """进程中断后的续跑收敛：保住 job_id 才能复用台账与目标卷。"""
+
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        state_file = os.path.join(self._tmp_dir.name, "jobs_state.json")
+        self.manager = JobManager(state_file=state_file)
+
+    def tearDown(self):
+        self._tmp_dir.cleanup()
+        logging.disable(logging.NOTSET)
+
+    def _interrupted_job(self):
+        job = self.manager.create_job(
+            [
+                MigrationRow(vm_name="vm-a", target_az="az1"),
+                MigrationRow(vm_name="vm-b", target_az="az1"),
+            ]
+        )
+        job.vms[0].mark_success()
+        job.vms[1].relay_disks = [
+            {"volume_id": "vol-1", "status": "success", "target_volume_id": "t-1"}
+        ]
+        # 模拟进程被杀：磁盘里还是 RUNNING，重启加载时被收敛为中断。
+        JobManager(state_file=self.manager._state_file)
+        self.manager.save_now()
+        restarted = JobManager(state_file=self.manager._state_file)
+        return restarted, restarted.get(job.id)
+
+    def test_restart_marks_job_interrupted_and_resumable(self):
+        _restarted, job = self._interrupted_job()
+
+        self.assertEqual(job.status, JobStatus.FAILED)
+        self.assertTrue(job.interrupted)
+        self.assertIsNotNone(job.interrupted_at)
+        self.assertIn("继续未完成的盘", job.error)
+
+    def test_resume_resets_unfinished_vms_and_keeps_relay_disks(self):
+        restarted, job = self._interrupted_job()
+
+        resumed = restarted.resume(job.id)
+
+        self.assertEqual(resumed.status, JobStatus.RUNNING)
+        self.assertFalse(resumed.interrupted)
+        self.assertEqual(resumed.resume_count, 1)
+        self.assertIsNone(resumed.error)
+        # 已成功的 VM 不重跑；中断的那台回到排队，逐盘结果原样保留。
+        self.assertEqual(resumed.vms[0].status, VmStatus.SUCCESS)
+        self.assertEqual(resumed.vms[1].status, VmStatus.QUEUED)
+        self.assertIsNone(resumed.vms[1].error)
+        self.assertEqual(
+            resumed.vms[1].relay_disks[0]["target_volume_id"], "t-1"
+        )
+
+    def test_resume_persists_so_second_restart_sees_running_job(self):
+        restarted, job = self._interrupted_job()
+        restarted.resume(job.id)
+
+        again = JobManager(state_file=self.manager._state_file).get(job.id)
+
+        # 续跑后又被重启：不认识的作业仍按"中断"收敛，但不会丢续跑次数。
+        self.assertEqual(again.resume_count, 1)
+
+    def test_resume_rejects_job_that_was_not_interrupted(self):
+        job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
+        job.status = JobStatus.FAILED
+
+        with self.assertRaises(ValueError):
+            self.manager.resume(job.id)
+
+    def test_resume_rejects_job_with_live_worker(self):
+        restarted, job = self._interrupted_job()
+        restarted.register_worker(job.id, threading.current_thread())
+
+        with self.assertRaises(ValueError) as ctx:
+            restarted.resume(job.id)
+
+        self.assertIn("仍在运行", str(ctx.exception))
+
+    def test_resume_only_touches_requested_vms(self):
+        job = self.manager.create_job(
+            [
+                MigrationRow(vm_name="vm-a", target_az="az1"),
+                MigrationRow(vm_name="vm-b", target_az="az1"),
+            ]
+        )
+        for vm in job.vms:
+            vm.mark_failed("中断")
+        job.status = JobStatus.FAILED
+        job.interrupted = True
+        job.interrupted_at = datetime.now(timezone.utc).isoformat()
+
+        self.manager.resume(job.id, ["vm-b"])
+
+        self.assertEqual(job.vms[0].status, VmStatus.FAILED)
+        self.assertEqual(job.vms[1].status, VmStatus.QUEUED)
+
+    def test_interrupted_job_ids_expire_after_protection_window(self):
+        job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
+        job.status = JobStatus.FAILED
+        job.interrupted = True
+        job.interrupted_at = "2026-09-19T00:00:00+00:00"
+
+        fresh = self.manager.interrupted_job_ids(
+            now=time.time(), grace_seconds=24 * 3600
+        )
+        expired = self.manager.interrupted_job_ids(
+            now=time.time() + 48 * 3600, grace_seconds=24 * 3600
+        )
+
+        self.assertIn(job.id, fresh)
+        self.assertNotIn(job.id, expired)
+
+    def test_running_job_ids_are_always_protected(self):
+        job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
+
+        self.assertIn(
+            job.id, self.manager.interrupted_job_ids(now=time.time())
+        )
+
+    def test_shutdown_stop_marks_job_resumable(self):
+        """SIGTERM 打断的作业同样要给「继续未完成的盘」入口。"""
+        job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
+
+        self.manager.execute(
+            job,
+            lambda vm, options: None,
+            {"vm_concurrency": 1},
+            should_stop=lambda: True,
+        )
+
+        self.assertEqual(job.status, JobStatus.FAILED)
+        self.assertTrue(job.interrupted)
+        self.assertIn("继续未完成的盘", job.error)
+        # 续跑入口可用：未被取消的作业能原地复位重跑。
+        resumed = self.manager.resume(job.id)
+        self.assertEqual(resumed.vms[0].status, VmStatus.QUEUED)
 
 
 if __name__ == "__main__":

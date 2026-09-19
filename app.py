@@ -40,7 +40,7 @@ from job_manager import JobManager
 from json_store import atomic_write_json
 from migration_manager import MigrationManager
 from migration_policies import MigrationPolicyStore
-from migration_planner import override_key
+from migration_planner import override_key, vm_channel
 from openstack_utils import OpenStackUtils
 from relay_admin_api import create_admin_blueprint
 from relay_api import create_blueprint
@@ -63,7 +63,7 @@ from relay_runtime import (
     sweep_all_runtimes,
 )
 from relay_secret import load_or_create_secret
-from state_machine import JobStatus
+from state_machine import JobStatus, MigrationJob
 from openstack_utils import DIAG_VERSION
 
 
@@ -851,6 +851,10 @@ def start_job_relay_runtime(
         scheduler_factory=scheduler_factory,
         # 卷/快照等待默认不限时，取消作业时必须能把等待中的轮询一并打断。
         should_stop=should_stop,
+        # 进程重启后被中断、等着「继续未完成的盘」的作业同样算 "还在用中间产物"：
+        # 否则它们台账里的在途记录会被别的作业的巡检当孤儿卷删掉，续跑时只能
+        # 重新打快照派生（大容量盘一次几小时）。
+        extra_live_jobs=lambda: job_manager.interrupted_job_ids(),
     )
     try:
         runtime.start()
@@ -1043,6 +1047,10 @@ def _serialize_job(job) -> dict[str, Any]:
         "status": job.status.value,
         "error": job.error,
         "cancelled": bool(getattr(job, "cancelled", False)),
+        # 续跑入口只对"被进程中断打断"的作业开放：前端据此显示按钮。
+        "interrupted": bool(getattr(job, "interrupted", False)),
+        "interrupted_at": getattr(job, "interrupted_at", None),
+        "resume_count": int(getattr(job, "resume_count", 0) or 0),
         "created_at": job.created_at,
         "vms": [_serialize_vm(vm) for vm in job.vms],
     }
@@ -1397,6 +1405,76 @@ def _ceph_conf_reachability_error(*conf_paths: str) -> str:
     return ""
 
 
+def _build_migrate_options(
+    *,
+    job_id: str,
+    source_auth: dict[str, str],
+    target_auth: dict[str, str],
+    source_conf_path: str,
+    target_conf_path: str,
+    profile: "EnvironmentProfile | None",
+) -> dict[str, Any]:
+    """把提交表单解析成作业 options。
+
+    提交与续跑共用：续跑必须沿用同一套解析口径，否则"续跑出来的参数和原作业
+    不一致"会以最难看的方式暴露（盘复用不上、网络映射丢失）。
+    """
+    options = {
+        "job_id": job_id,
+        "source_auth_args": source_auth,
+        "target_auth_args": target_auth,
+        "source_ceph_conf": source_conf_path,
+        "target_ceph_conf": target_conf_path,
+        "source_ceph_pool": request.form.get("source_ceph_pool")
+        or (profile.source_ceph_pool if profile else None)
+        or "volumes",
+        "target_ceph_pool": request.form.get("target_ceph_pool")
+        or (profile.target_ceph_pool if profile else None)
+        or "volumes",
+        "admin_password": (request.form.get("admin_password") or "").strip()
+        or default_vm_pass,
+        "vm_concurrency": _positive_int(request.form.get("vm_concurrency"), 1, 10),
+        "volume_concurrency": _positive_int(
+            request.form.get("volume_concurrency"), 1, 8
+        ),
+        "rate_limit_mb_s": _non_negative_float(request.form.get("rate_limit_mb_s")),
+        "delta_rounds": _positive_int(request.form.get("delta_rounds"), 0, 10),
+        "delta_threshold_mb": _non_negative_float(
+            request.form.get("delta_threshold_mb")
+        ),
+        "delta_interval_seconds": _non_negative_float(
+            request.form.get("delta_interval_seconds")
+        ),
+        "cutover_mode": (
+            "manual"
+            if (request.form.get("cutover_mode") or "").strip() == "manual"
+            else "auto"
+        ),
+        # 「快照 / 快照派生卷」等待上限（秒）：0 = 不限时（默认）。
+        # 商业存储上这一步常是存储侧全量拷贝，200GiB 实测能超过 1 小时，
+        # 1TiB 按 20s/GiB 要 5 小时以上；按时间判死会让平台在云上还在建盘
+        # 时判失败并回收资源。填正数时上限放宽到 7 天，且会按卷大小自适应。
+        "volume_ready_timeout": _non_negative_float(
+            request.form.get("volume_ready_timeout"),
+            maximum=7 * 24 * 3600.0,
+        ),
+        "target_volume_type": request.form.get("target_volume_type")
+        or (profile.target_volume_type if profile else None)
+        or None,
+        "vm_network_overrides": _json_form_field(
+            request.form.get("vm_network_overrides"), dict, "vm_network_overrides"
+        ),
+        "volume_overrides": _json_form_field(
+            request.form.get("volume_overrides"), dict, "volume_overrides"
+        ),
+    }
+    options.update(relay_options_from_form(request.form))
+    relay_hole_mode_override(options)
+    options["source_cloud"] = _cloud_fingerprint(source_auth)
+    options["target_cloud"] = _cloud_fingerprint(target_auth)
+    return options
+
+
 def _create_job_and_files(
     *,
     require_ceph: bool = True,
@@ -1675,67 +1753,14 @@ def api_migrate():
 
         # 先把 options 全部解析、校验完再注册作业。否则像 parse_relay_options
         # 这类校验失败时，作业已经注册却没有执行线程，会永远停在 running。
-        options = {
-            "job_id": job_id,
-            "source_auth_args": source_auth,
-            "target_auth_args": target_auth,
-            "source_ceph_conf": source_conf_path,
-            "target_ceph_conf": target_conf_path,
-            "source_ceph_pool": request.form.get("source_ceph_pool")
-            or (profile.source_ceph_pool if profile else None)
-            or "volumes",
-            "target_ceph_pool": request.form.get("target_ceph_pool")
-            or (profile.target_ceph_pool if profile else None)
-            or "volumes",
-            "admin_password": (request.form.get("admin_password") or "").strip()
-            or default_vm_pass,
-            "vm_concurrency": _positive_int(
-                request.form.get("vm_concurrency"), 1, 10
-            ),
-            "volume_concurrency": _positive_int(
-                request.form.get("volume_concurrency"), 1, 8
-            ),
-            "rate_limit_mb_s": _non_negative_float(
-                request.form.get("rate_limit_mb_s")
-            ),
-            "delta_rounds": _positive_int(
-                request.form.get("delta_rounds"), 0, 10
-            ),
-            "delta_threshold_mb": _non_negative_float(
-                request.form.get("delta_threshold_mb")
-            ),
-            "delta_interval_seconds": _non_negative_float(
-                request.form.get("delta_interval_seconds")
-            ),
-            "cutover_mode": (
-                "manual"
-                if (request.form.get("cutover_mode") or "").strip() == "manual"
-                else "auto"
-            ),
-            # 「快照 / 快照派生卷」等待上限（秒）：0 = 不限时（默认）。
-            # 商业存储上这一步常是存储侧全量拷贝，200GiB 实测能超过 1 小时，
-            # 1TiB 按 20s/GiB 要 5 小时以上；按时间判死会让平台在云上还在建盘
-            # 时判失败并回收资源。填正数时上限放宽到 7 天，且会按卷大小自适应。
-            "volume_ready_timeout": _non_negative_float(
-                request.form.get("volume_ready_timeout"),
-                maximum=7 * 24 * 3600.0,
-            ),
-            "target_volume_type": request.form.get("target_volume_type")
-            or (profile.target_volume_type if profile else None)
-            or None,
-            "vm_network_overrides": _json_form_field(
-                request.form.get("vm_network_overrides"),
-                dict,
-                "vm_network_overrides",
-            ),
-            "volume_overrides": _json_form_field(
-                request.form.get("volume_overrides"), dict, "volume_overrides"
-            ),
-        }
-        options.update(relay_options_from_form(request.form))
-        relay_hole_mode_override(options)
-        options["source_cloud"] = _cloud_fingerprint(source_auth)
-        options["target_cloud"] = _cloud_fingerprint(target_auth)
+        options = _build_migrate_options(
+            job_id=job_id,
+            source_auth=source_auth,
+            target_auth=target_auth,
+            source_conf_path=source_conf_path,
+            target_conf_path=target_conf_path,
+            profile=profile,
+        )
         try:
             relay_config = parse_relay_options(options)
         except ValueError as exc:
@@ -1746,99 +1771,14 @@ def api_migrate():
         job = job_manager.create_job(rows, job_id=job_id)
         # 表单自带的提交参数快照：作业详情页后续可用它「调整参数重新提交」。
         _save_submit_params(job_id, request.form.get("submit_snapshot"))
-
-        def worker():
-            relay_runtime = None
-            try:
-                if relay_config is not None:
-                    relay_runtime = start_job_relay_runtime(
-                        relay_config,
-                        source_auth=source_auth,
-                        target_auth=target_auth,
-                        job_id=job_id,
-                        options=options,
-                        should_stop=lambda: (
-                            shutdown_coordinator.stopping
-                            or job_manager.is_cancelled(job.id)
-                        ),
-                    )
-
-                def run_vm(vm, _options):
-                    source_os = OpenStackUtils(source_auth)
-                    target_os = OpenStackUtils(target_auth)
-                    ceph_utils = CephUtils(
-                        source_conf=options["source_ceph_conf"],
-                        source_pool=options["source_ceph_pool"],
-                        target_conf=options["target_ceph_conf"],
-                        target_pool=options["target_ceph_pool"],
-                    )
-                    manager = MigrationManager(
-                        source_os,
-                        target_os,
-                        ceph_utils,
-                        can_proceed=lambda: (
-                            not shutdown_coordinator.stopping
-                            and not job_manager.is_cancelled(job.id)
-                        ),
-                        cancelled=lambda: job_manager.is_cancelled(job.id),
-                        cutover_requested=lambda: job_manager.is_cutover_requested(
-                            job.id, vm.name
-                        ),
-                        sync_requested=lambda: job_manager.is_sync_requested(
-                            job.id, vm.name
-                        ),
-                        disk_retry_take=lambda: job_manager.take_disk_retry_request(
-                            job.id, vm.name
-                        ),
-                        persist=lambda: job_manager.save_now(),
-                    )
-                    manager.migrate_vm(vm, options)
-
-                job_manager.execute(
-                    job,
-                    run_vm,
-                    options,
-                    should_stop=lambda: (
-                        shutdown_coordinator.stopping
-                        or job_manager.is_cancelled(job.id)
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001
-                logging.exception("[MIGRATION] Job %s 后台执行异常", job.id)
-                job.status = JobStatus.FAILED
-                job.error = str(exc)
-            finally:
-                if relay_runtime is not None:
-                    try:
-                        relay_runtime.finish()
-                    finally:
-                        drop_runtime(job_id)
-                # 运行时可回收后，盘上的保留信息已经没有对应的中间卷了：
-                # 清掉标记，避免页面继续显示"中间卷保留中"。
-                for vm in getattr(job, "vms", []) or []:
-                    for disk in getattr(vm, "relay_disks", []) or []:
-                        if disk.get("retained_until"):
-                            disk["retained_until"] = 0.0
-                            disk["retain_reason"] = ""
-                job_manager.save_now()
-                # 作业结束后回收该作业在内存注册表里的任务/结果缓存，
-                # 否则长跑进程里这些字典只增不减。
-                try:
-                    RELAY_STATE.forget_job(job_id)
-                except Exception:  # noqa: BLE001 - 缓存清理失败不影响任务结果
-                    logging.exception("[MIGRATION] 清理中转机会话缓存失败 job=%s", job_id)
-                job_manager.unregister_worker(job_id)
-                job_manager.sweep_best_effort()
-
-        thread = threading.Thread(
-            target=worker,
-            # Non-daemon so a graceful shutdown waits for the running volume
-            # copy to finish instead of killing it mid-import.
-            daemon=False,
-            name=f"job-{job.id}",
+        _launch_job_worker(
+            job=job,
+            job_id=job_id,
+            options=options,
+            relay_config=relay_config,
+            source_auth=source_auth,
+            target_auth=target_auth,
         )
-        job_manager.register_worker(job_id, thread)
-        thread.start()
         return jsonify({"ok": True, "job_id": job.id})
     except Exception as exc:  # noqa: BLE001
         logging.exception("[MIGRATION] 创建任务失败")
@@ -1850,6 +1790,226 @@ def api_migrate():
         elif job_dir:
             shutil.rmtree(job_dir, ignore_errors=True)
         return jsonify({"ok": False, "error": str(exc)}), 400
+
+
+def _launch_job_worker(
+    *,
+    job: MigrationJob,
+    job_id: str,
+    options: dict[str, Any],
+    relay_config: Any,
+    source_auth: dict[str, str],
+    target_auth: dict[str, str],
+) -> None:
+    """起一个作业执行线程：装配中转机运行时 → 逐 VM 执行 → 收尾回收。
+
+    提交（``/api/migrate``）与续跑（``/api/jobs/<id>/resume``）共用这一段：
+    两条路径的区别只在"作业对象是新建的还是复用的"，执行方式必须完全一致，
+    否则续跑会漏掉中转机运行时的收尾与作业状态落盘。
+    """
+
+    def worker():
+        relay_runtime = None
+        try:
+            if relay_config is not None:
+                relay_runtime = start_job_relay_runtime(
+                    relay_config,
+                    source_auth=source_auth,
+                    target_auth=target_auth,
+                    job_id=job_id,
+                    options=options,
+                    should_stop=lambda: (
+                        shutdown_coordinator.stopping
+                        or job_manager.is_cancelled(job.id)
+                    ),
+                )
+
+            def run_vm(vm, _options):
+                source_os = OpenStackUtils(source_auth)
+                target_os = OpenStackUtils(target_auth)
+                ceph_utils = CephUtils(
+                    source_conf=options["source_ceph_conf"],
+                    source_pool=options["source_ceph_pool"],
+                    target_conf=options["target_ceph_conf"],
+                    target_pool=options["target_ceph_pool"],
+                )
+                manager = MigrationManager(
+                    source_os,
+                    target_os,
+                    ceph_utils,
+                    can_proceed=lambda: (
+                        not shutdown_coordinator.stopping
+                        and not job_manager.is_cancelled(job.id)
+                    ),
+                    cancelled=lambda: job_manager.is_cancelled(job.id),
+                    cutover_requested=lambda: job_manager.is_cutover_requested(
+                        job.id, vm.name
+                    ),
+                    sync_requested=lambda: job_manager.is_sync_requested(
+                        job.id, vm.name
+                    ),
+                    disk_retry_take=lambda: job_manager.take_disk_retry_request(
+                        job.id, vm.name
+                    ),
+                    persist=lambda: job_manager.save_now(),
+                )
+                manager.migrate_vm(vm, options)
+
+            job_manager.execute(
+                job,
+                run_vm,
+                options,
+                should_stop=lambda: (
+                    shutdown_coordinator.stopping
+                    or job_manager.is_cancelled(job.id)
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logging.exception("[MIGRATION] Job %s 后台执行异常", job.id)
+            job.status = JobStatus.FAILED
+            job.error = str(exc)
+        finally:
+            if relay_runtime is not None:
+                try:
+                    relay_runtime.finish()
+                finally:
+                    drop_runtime(job_id)
+            # 运行时可回收后，盘上的保留信息已经没有对应的中间卷了：
+            # 清掉标记，避免页面继续显示"中间卷保留中"。
+            for vm in getattr(job, "vms", []) or []:
+                for disk in getattr(vm, "relay_disks", []) or []:
+                    if disk.get("retained_until"):
+                        disk["retained_until"] = 0.0
+                        disk["retain_reason"] = ""
+            job_manager.save_now()
+            # 作业结束后回收该作业在内存注册表里的任务/结果缓存，
+            # 否则长跑进程里这些字典只增不减。
+            try:
+                RELAY_STATE.forget_job(job_id)
+            except Exception:  # noqa: BLE001 - 缓存清理失败不影响任务结果
+                logging.exception("[MIGRATION] 清理中转机会话缓存失败 job=%s", job_id)
+            job_manager.unregister_worker(job_id)
+            job_manager.sweep_best_effort()
+
+    thread = threading.Thread(
+        target=worker,
+        # Non-daemon so a graceful shutdown waits for the running volume
+        # copy to finish instead of killing it mid-import.
+        daemon=False,
+        name=f"job-{job.id}",
+    )
+    job_manager.register_worker(job_id, thread)
+    thread.start()
+
+
+@app.post("/api/jobs/<job_id>/resume")
+def api_job_resume(job_id: str):
+    """续跑被进程退出/Pod 重启打断的作业（复用原 job_id）。
+
+    与「调整参数重新提交」的区别是**沿用同一个作业**：台账里的拷贝偏移、已派生
+    的拷贝卷、已写入数据的目标卷都还在，续跑能把几小时的重新派生省掉，只补传
+    没传完的字节。因此这里不接受 Excel/清单（VM 列表已在作业里），但需要重新
+    提供凭据（口令不进提交快照）与本次的中转机参数（由前端回放向导表单）。
+    """
+    job = job_manager.get(job_id)
+    if job is None:
+        return jsonify({"ok": False, "error": "job 不存在"}), 404
+    if shutdown_coordinator.stopping:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": shutdown_coordinator.reject_new_message,
+                }
+            ),
+            503,
+        )
+    if job_manager.is_worker_alive(job_id):
+        return jsonify({"ok": False, "error": "作业仍在运行，不需要续跑"}), 409
+
+    job_dir = os.path.join(app.config["UPLOAD_FOLDER"], job_id)
+    profile_id = (request.form.get("profile_id") or "").strip()
+    profile: EnvironmentProfile | None = None
+    if profile_id:
+        profile = _environment_profile_store().get(profile_id)
+        if profile is None:
+            return jsonify({"ok": False, "error": f"环境档案不存在：{profile_id}"}), 400
+    source_auth = _auth_args("source", _profile_auth(profile, "source"))
+    target_auth = _auth_args("target", _profile_auth(profile, "target"))
+    # 表单缺 data_channel 时按提交快照兜底：续跑必须走中转机通道，不能因为
+    # 少带一个字段就静默按 RBD 直连跑（那会在目标端重复建机）。
+    snapshot_form = (_load_submit_params(job_id) or {}).get("form") or {}
+    channel = (
+        request.form.get("data_channel")
+        or (snapshot_form.get("data_channel") if isinstance(snapshot_form, dict) else "")
+        or ""
+    ).strip().lower()
+    if channel != "relay":
+        # RBD 直连通道重跑一台 VM 会在目标端再建一套目标机/卷，续跑反而制造
+        # 重复资源；这类作业按提示走「调整参数重新提交」更安全。
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": (
+                        "续跑只支持中转机通道的作业（RBD 直连通道重跑会重复创建"
+                        "目标机，请用「调整参数重新提交」）"
+                    ),
+                }
+            ),
+            400,
+        )
+    # 中转机通道的作业可能从来没上传过 conf（提交时 require_ceph=False）：
+    # 沿用提交时的口径——文件不在就留空，别指一个不存在的路径。
+    source_conf_path = os.path.join(job_dir, "source_ceph.conf")
+    if not os.path.exists(source_conf_path):
+        source_conf_path = ""
+    target_conf_path = os.path.join(job_dir, "target_ceph.conf")
+    if not os.path.exists(target_conf_path):
+        target_conf_path = ""
+    options = _build_migrate_options(
+        job_id=job_id,
+        source_auth=source_auth,
+        target_auth=target_auth,
+        source_conf_path=source_conf_path,
+        target_conf_path=target_conf_path,
+        profile=profile,
+    )
+    options["data_channel"] = "relay"
+    try:
+        relay_config = parse_relay_options(options)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    # 只重跑中转机通道、且还没落终态的 VM：已成功的 VM 目标机已经建好，
+    # 用户取消的 VM 是明确意图，都不该被续跑重新翻出来。
+    relay_vm_names = [
+        vm.name
+        for vm in job.vms
+        if vm_channel(options, vm.name, vm.source_server_id).strip().lower() == "relay"
+    ]
+    try:
+        job_manager.resume(job_id, relay_vm_names)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    if request.form.get("submit_snapshot"):
+        # 续跑时用户可能顺手改了参数：快照跟着更新，下次重新提交用得到。
+        _save_submit_params(job_id, request.form.get("submit_snapshot"))
+    try:
+        _launch_job_worker(
+            job=job,
+            job_id=job_id,
+            options=options,
+            relay_config=relay_config,
+            source_auth=source_auth,
+            target_auth=target_auth,
+        )
+    except Exception as exc:  # noqa: BLE001 - 线程没起来要如实回落状态
+        logging.exception("[MIGRATION] 续跑作业失败 job=%s", job_id)
+        job.status = JobStatus.FAILED
+        job.error = f"续跑失败：{exc}"
+        job_manager.save_now()
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "job_id": job_id, "resumed": True})
 
 
 @app.get("/api/jobs/<job_id>")
@@ -2055,7 +2215,11 @@ def api_vm_disk_release(job_id: str, vm_name: str):
             jsonify(
                 {
                     "ok": False,
-                    "error": "任务已结束，中间卷已随任务回收，无需释放",
+                    "error": (
+                        "这个作业当前没有运行时（作业已结束，或进程重启过）：中间卷"
+                        "不会因为进程重启被删除。被中断的作业可以先点「继续未完成的"
+                        "盘」恢复运行时，再释放这些中间卷"
+                    ),
                 }
             ),
             409,

@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 import concurrent.futures
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from config import UPLOAD_FOLDER
@@ -59,6 +60,20 @@ def _conf_fingerprint(path: str) -> str:
             return hashlib.sha256(handle.read()).hexdigest()
     except OSError:
         return os.path.abspath(path)
+
+
+def _parse_iso_seconds(value: str | None) -> float | None:
+    """ISO8601 时间戳转 epoch 秒；缺失/损坏时返回 None（调用方视为已过期）。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
 
 
 class JobManager:
@@ -141,16 +156,14 @@ class JobManager:
         旧实现此时直接 return，任务会永远停在 RUNNING：既不能被 cancel，也不能
         delete。因此没有未完成 VM 时也要按 refresh_status() 收敛（空任务按完成
         处理），避免永久卡死。返回是否发生了改动。
+
+        有未完成 VM 时除了把作业判失败，还会打上 ``interrupted`` 标记：作业详情
+        页据此给出「继续未完成的盘」入口。续跑沿用同一个 job_id，因此台账里的
+        拷贝偏移、派生卷和目标卷都还能复用（换新作业等于全部重来）。
         """
         if job.status != JobStatus.RUNNING:
             return False
-        terminal = (
-            VmStatus.SUCCESS,
-            VmStatus.FAILED,
-            VmStatus.PREFLIGHT_FAILED,
-            VmStatus.CANCELLED,
-        )
-        unfinished = [vm for vm in job.vms if vm.status not in terminal]
+        unfinished = job.unfinished_vms()
         if not unfinished:
             job.refresh_status()
             if job.status == JobStatus.RUNNING:
@@ -158,9 +171,14 @@ class JobManager:
                 job.status = JobStatus.COMPLETED
             return True
         job.status = JobStatus.FAILED
-        job.error = "上次运行被中断（进程退出/重启），未完成 VM 请核对后重新发起"
+        job.interrupted = True
+        job.interrupted_at = datetime.now(timezone.utc).isoformat()
+        job.error = (
+            "上次运行被中断（进程退出/重启）；可点「继续未完成的盘」复用已完成的"
+            "盘、已写入的目标卷与拷贝断点，也可以按原参数重新提交"
+        )
         for vm in unfinished:
-            vm.mark_failed("进程中断，任务需重新发起")
+            vm.mark_failed("进程中断，可点「继续未完成的盘」续跑")
         return True
 
     def _save(self) -> None:
@@ -180,6 +198,90 @@ class JobManager:
 
     def save_now(self) -> None:
         self._save()
+
+    def interrupted_job_ids(
+        self,
+        now: float | None = None,
+        grace_seconds: int | None = None,
+    ) -> set[str]:
+        """还在保护期内的中断作业 id。
+
+        中转机对账只回收"没有活作业认领"的残留，而"活作业"原先只看进程内内存
+        注册表（``_RUNTIMES``）：Pod 重启后它是空的，正在续跑的作业自己的台账
+        记录会被别的作业的巡检当孤儿删掉（派生卷+快照直接没了，重试只能重新
+        打快照）。把中断作业也纳进来即可，但必须有时限——否则一个没人再管的
+        作业会让它的残留资源永远不回收。
+        """
+        if grace_seconds is None:
+            grace_seconds = env_int(
+                "MIGRATION_INTERRUPTED_PROTECT_SECONDS", 24 * 3600, minimum=60
+            )
+        current = time.time() if now is None else now
+        protected: set[str] = set()
+        with self._lock:
+            for job in self._jobs.values():
+                if not job.interrupted and job.status != JobStatus.RUNNING:
+                    continue
+                if not job.interrupted:
+                    protected.add(job.id)
+                    continue
+                stamp = _parse_iso_seconds(job.interrupted_at)
+                # 时间戳读不出来（老状态文件/人工改坏）时不再保护：否则残留
+                # 资源会永久不回收，而保护期本身只是"给续跑留时间"。
+                if stamp is not None and current - stamp <= float(grace_seconds):
+                    protected.add(job.id)
+        return protected
+
+    def resume(
+        self, job_id: str, vm_names: list[str] | None = None
+    ) -> MigrationJob:
+        """把被进程退出打断的作业复位为可执行，返回作业对象。
+
+        只重置要重跑的 VM：已成功的 VM 保持原样（它们的目标机/卷已经就绪），
+        用户取消的 VM 不动（取消是明确意图）。VM 上的 ``relay_disks`` 一律保留，
+        续跑靠它 + 台账偏移复用已写入的目标卷和已派生的拷贝源。
+        校验不过时抛 ``ValueError``（消息可直接回给用户）。
+        """
+        wanted = {str(name) for name in (vm_names or []) if str(name)}
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise ValueError("作业不存在")
+            thread = self._workers.get(job_id)
+            if thread is not None and thread.is_alive():
+                raise ValueError("作业仍在运行，不需要续跑")
+            if not job.interrupted:
+                raise ValueError("该作业不是被进程中断打断的，请用「调整参数重新提交」")
+            candidates = [
+                vm
+                for vm in job.resumable_vms()
+                if not wanted or vm.name in wanted
+            ]
+            if not candidates:
+                raise ValueError("这个作业没有需要续跑的 VM")
+            for vm in candidates:
+                vm.status = VmStatus.QUEUED
+                vm.set_phase("queued")
+                vm.error = None
+                vm.finished_at = None
+                vm.duration_seconds = None
+                vm.disk_retry_requested = False
+                vm.disk_retry_volume_ids = []
+            job.interrupted = False
+            job.interrupted_at = None
+            job.resume_count = int(job.resume_count or 0) + 1
+            job.status = JobStatus.RUNNING
+            job.error = None
+        self._save()
+        logging.warning(
+            "[MIGRATION] 作业 %s 续跑（第 %s 次）：重新执行 %s 台 VM（%s），"
+            "已完成的盘与目标卷继续复用",
+            job_id,
+            job.resume_count,
+            len(candidates),
+            "、".join(vm.name for vm in candidates),
+        )
+        return job
 
     def cleanup_old_uploads(
         self,
@@ -888,7 +990,14 @@ class JobManager:
                 logging.warning("[MIGRATION] Job %s 已按用户取消停止", job.id)
             else:
                 job.status = JobStatus.FAILED
-                job.error = "迁移任务被停机信号中断，部分 VM 未完成（可重新发起剩余 VM）"
+                # 停机信号也是"进程退出打断"：打上中断标记，重启后可点
+                # 「继续未完成的盘」复用已派生的拷贝卷与已写入的目标卷。
+                job.interrupted = True
+                job.interrupted_at = datetime.now(timezone.utc).isoformat()
+                job.error = (
+                    "迁移任务被停机信号中断，部分 VM 未完成；重启后可点"
+                    "「继续未完成的盘」续跑，或按原参数重新提交剩余 VM"
+                )
                 logging.warning("[MIGRATION] Job %s 已按停机信号停止", job.id)
             self._save()
             return

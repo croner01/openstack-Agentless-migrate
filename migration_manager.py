@@ -298,7 +298,12 @@ class MigrationManager:
     # ---------- helpers ----------
 
     def _migrate_vm_via_relay(self, vm: VmTask, options: dict[str, Any]) -> None:
-        """中转机通道：停源 → 逐卷快照派生并拷贝 → 用目标卷建 VM。"""
+        """中转机通道：停源 → 逐卷快照派生并拷贝 → 用目标卷建 VM。
+
+        这条路径可以被"续跑"复用：作业被进程退出打断后重新执行同一台 VM 时，
+        上次已成功的盘（目标卷里数据已完整）直接沿用，未完成的盘沿用目标卷并
+        按台账偏移续传，只有真正缺了目标卷的盘才重新派生拷贝。
+        """
         mover_factory = options.get("relay_mover_factory")
         if mover_factory is None:
             raise RuntimeError("未配置中转机搬运器，无法走中转机通道")
@@ -334,6 +339,9 @@ class MigrationManager:
         ) or {}
         self._set_phase(vm, VmStatus.COPYING_VOLUMES, "relay_copying")
         indexed_entries = list(enumerate([boot_entries[0]] + data_entries))
+        # 续跑用的"上次逐盘结果"必须在重建 relay_disks 之前抓下来：下面那行会把
+        # 明细整体覆盖成 pending，之后再读就什么都读不到了。
+        previous_disks = [dict(disk) for disk in (vm.relay_disks or [])]
         # 逐块登记结果：中转机的运行时会在作业结束后被回收，这里不落一份的话
         # 页面就再也看不到"这台 VM 完成了几块盘、失败了几块盘"。
         vm.relay_disks = [
@@ -350,6 +358,13 @@ class MigrationManager:
             }
             for position, (_, entry) in enumerate(indexed_entries)
         ]
+        # 续跑：把上一次（进程中断前）的逐盘结果搬回来，并算出这一轮真正要重做
+        # 的盘。必须在 relay_disks 建好之后做，否则 carried 条目会被覆盖掉。
+        carried, pending_entries, resume_targets = self._relay_resume_plan(
+            vm, previous_disks, indexed_entries, mover
+        )
+        for position, disk in carried.items():
+            vm.relay_disks[position] = disk
         # relay_disks 与 indexed_entries 同序，PreparedVolume.index 就是这里的下标。
         self._disk_retry_wait = float(
             options.get("relay_disk_retry_wait_seconds") or 0
@@ -360,7 +375,12 @@ class MigrationManager:
         active: list[Any] = []
         try:
             prepared, prepare_failures = self._prepare_relay_volumes(
-                mover, vm, indexed_entries, volume_types, workers=prepare_workers,
+                mover,
+                vm,
+                pending_entries,
+                volume_types,
+                workers=prepare_workers,
+                reuse_targets=resume_targets,
             )
             # 准备阶段失败的盘不会进 active，得先落到盘明细上，否则这一轮
             # 聚合失败集合时看不到它。
@@ -780,6 +800,87 @@ class MigrationManager:
                 disk["status"] = "pending"
                 disk["error"] = ""
 
+    def _relay_resume_plan(
+        self,
+        vm: VmTask,
+        previous_disks: list[dict[str, Any]],
+        indexed_entries: list[tuple[int, dict[str, Any]]],
+        mover: Any,
+    ) -> tuple[dict[int, dict[str, Any]], list[tuple[int, dict[str, Any]]], dict[int, str]]:
+        """续跑时决定哪些盘沿用上次结果、哪些盘要重做。
+
+        返回 ``(沿用条目, 待准备条目, 待复用目标卷)``。只有"盘序 + 源卷 id 一致"
+        且"目标卷此刻仍可用"的盘才沿用：作业被进程退出打断后重跑同一台 VM，
+        已完成的盘没必要再花几小时重新打快照派生。
+        """
+        previous: dict[int, dict[str, Any]] = {}
+        for position, disk in enumerate(previous_disks or []):
+            if isinstance(disk, dict):
+                previous[position] = disk
+        if not previous:
+            return {}, list(indexed_entries), {}
+        carried: dict[int, dict[str, Any]] = {}
+        pending: list[tuple[int, dict[str, Any]]] = []
+        reuse: dict[int, str] = {}
+        for position, entry in indexed_entries:
+            origin = previous.get(position)
+            volume_id = str(entry.get("volume_id") or "")
+            if origin is None or str(origin.get("volume_id") or "") != volume_id:
+                # 盘序/源卷变了（换过盘或换了 VM）：上次的结论不能作数。
+                pending.append((position, entry))
+                continue
+            target_volume_id = str(origin.get("target_volume_id") or "")
+            if (
+                str(origin.get("status") or "") == "success"
+                and target_volume_id
+                and self._relay_target_reusable(
+                    mover, target_volume_id, int(entry.get("size") or 0)
+                )
+            ):
+                kept = dict(origin)
+                kept["error"] = ""
+                carried[position] = kept
+                if position == 0:
+                    # 系统盘的 bootable 在上一轮传输成功后设过；续跑跳过传输时
+                    # 再置一次，兜住"置位后进程立刻退出"的窗口。
+                    self._mark_relay_boot_volume(mover, target_volume_id)
+                logging.info(
+                    "[MIGRATION] VM %s 盘 %s 续跑沿用已完成的目标卷 %s",
+                    vm.name,
+                    volume_id,
+                    target_volume_id,
+                )
+                continue
+            if target_volume_id:
+                # 盘没传完/传失败：目标卷里已写入的字节还在，续传能省一次全量。
+                reuse[position] = target_volume_id
+            pending.append((position, entry))
+        return carried, pending, reuse
+
+    @staticmethod
+    def _relay_target_reusable(mover: Any, volume_id: str, size: int) -> bool:
+        """目标卷此刻还能不能沿用；判断不了就按"不能"处理（重做更安全）。"""
+        checker = getattr(mover, "target_volume_reusable", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(volume_id, size))
+        except Exception:  # noqa: BLE001 - 校验异常按不可用处理
+            logging.exception(
+                "[MIGRATION] 校验续跑目标卷失败 target=%s", volume_id
+            )
+            return False
+
+    @staticmethod
+    def _mark_relay_boot_volume(mover: Any, volume_id: str) -> None:
+        """续跑沿用已完成的系统盘时补一次 bootable 置位。"""
+        try:
+            mover.lifecycle.mark_bootable(volume_id=volume_id)
+        except Exception:  # noqa: BLE001 - 置位失败会在建机时暴露，不打断续跑
+            logging.exception(
+                "[MIGRATION] 续跑补置系统盘 bootable 失败 target=%s", volume_id
+            )
+
     @staticmethod
     def _relay_failed_disks(vm: VmTask) -> list[dict[str, Any]]:
         """聚合 VM 上仍处于失败态的盘，作为等待重试/可点重试的完整集合。
@@ -853,6 +954,11 @@ class MigrationManager:
         self,
         vm: VmTask,
     ) -> list[str]:
+        # 续跑（进程中断后重跑同一台 VM）时上一轮已经建过端口：复用而不是再建
+        # 一批，否则每续跑一次就在目标云留下一组孤儿端口占配额。
+        reused = self._reuse_existing_target_ports(vm)
+        if reused:
+            return reused
         vm_overrides = getattr(self, "_vm_network_overrides", {}) or {}
         source_addresses = self.source_os.get_server_addresses(vm.source_server_id)
         vm_entries = (
@@ -933,6 +1039,35 @@ class MigrationManager:
                     port.id,
                 )
         return port_ids
+
+    def _reuse_existing_target_ports(self, vm: VmTask) -> list[str]:
+        """续跑时复用上一轮已建好的目标端口；端口已删则返回空让调用方重建。
+
+        端口里带着规划好的 IP/MAC，重建一批不仅浪费配额，还可能让"同一台 VM
+        的两个目标端口"同时存在，后面排查网络问题时无从下手。
+        """
+        existing = [str(item) for item in (vm.target_network_ports or []) if str(item)]
+        if not existing:
+            return []
+        alive: list[str] = []
+        for port_id in existing:
+            try:
+                port = self.target_os.get_port(port_id)
+            except Exception:  # noqa: BLE001 - 查不到/已删除都按不可复用处理
+                logging.warning(
+                    "[MIGRATION] VM %s 目标端口 %s 已不可用，重新创建", vm.name, port_id
+                )
+                return []
+            if port is None:
+                logging.warning(
+                    "[MIGRATION] VM %s 目标端口 %s 已不存在，重新创建", vm.name, port_id
+                )
+                return []
+            alive.append(port_id)
+        logging.info(
+            "[MIGRATION] VM %s 续跑复用已有目标端口 %s", vm.name, "、".join(alive)
+        )
+        return alive
 
     @staticmethod
     def _stop_and_wait(server_id: str, os_utils) -> None:

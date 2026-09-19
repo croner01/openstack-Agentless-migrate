@@ -1786,6 +1786,10 @@ class OpenStackUtils:
     def delete_port(self, port_id: str) -> None:
         self.conn.network.delete_port(port_id)
 
+    def get_port(self, port_id: str):
+        """按 id 取端口；不存在时抛 404（续跑复用旧端口前用它核对）。"""
+        return self.conn.network.get_port(port_id)
+
     def get_compute_limits(self) -> dict[str, int]:
         """尽力读取计算配额用量（vCPU/RAM/实例数）；读不到返回空字典。
 
