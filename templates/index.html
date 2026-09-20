@@ -564,7 +564,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                     </div>
                     <table class="table">
                         <thead><tr>
-                            <th>Job ID</th><th>状态</th><th>VM（成/败/总）</th><th>待切换</th><th>创建时间</th><th style="text-align:right">操作</th>
+                            <th>Job ID</th><th>状态</th><th>VM（成/败/总）</th><th>待切换</th><th>创建时间（UTC+8）</th><th style="text-align:right">操作</th>
                         </tr></thead>
                         <tbody id="job-table-body"><tr><td colspan="6" class="empty-box">加载中…</td></tr></tbody>
                     </table>
@@ -3963,13 +3963,32 @@ function phaseLabel(phase) {
     return map[phase] || phase || '';
 }
 
-function formatTime(iso) {
-    if (!iso) return '—';
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return String(iso);
-    const pad = value => String(value).padStart(2, '0');
-    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
-        ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds());
+/* 墙上时间统一按 UTC+8 展示：作业/VM 的 created_at 是 UTC ISO 字符串，中转机
+   节点/保留期是 epoch 秒。浏览器的本地时区不可控（服务器常见就是 UTC），直接走
+   本地时区格式化 / getHours 会显示成 UTC，运维对着云平台本地时间看差 8 小时；
+   这里用固定的 +08:00 偏移，完全不看运行环境时区。 */
+const UTC8_OFFSET_SECONDS = 8 * 3600;
+function utc8Date(value) {
+    if (value === null || value === undefined || value === '') return null;
+    let ms;
+    if (typeof value === 'number') {
+        ms = value * 1000;
+    } else {
+        const text = String(value).trim();
+        // 纯数字按 epoch 秒（中转机台账），其余按 ISO 日期解析（作业/VM 时间）。
+        ms = /^-?\d+(\.\d+)?$/.test(text) ? Number(text) * 1000 : Date.parse(text);
+    }
+    if (!Number.isFinite(ms)) return null;
+    return new Date(ms + UTC8_OFFSET_SECONDS * 1000);
+}
+
+function formatTime(value, withSeconds = true) {
+    const date = utc8Date(value);
+    if (!date) return (value === null || value === undefined || value === '') ? '—' : String(value);
+    const pad = num => String(num).padStart(2, '0');
+    const text = date.getUTCFullYear() + '-' + pad(date.getUTCMonth() + 1) + '-' +
+        pad(date.getUTCDate()) + ' ' + pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes());
+    return withSeconds ? text + ':' + pad(date.getUTCSeconds()) : text;
 }
 
 function resourceLabel(resource) {
@@ -4097,7 +4116,7 @@ function renderJob(job) {
     statusLbl.appendChild(jobStatusBadge(job.status));
     const vms = job.vms || [];
     $('#job-desc-lbl').textContent =
-        'VM ' + vms.length + ' 台 · 创建于 ' + (job.created_at || '—');
+        'VM ' + vms.length + ' 台 · 创建于 ' + formatTime(job.created_at);
     const resubmitBtn = $('#job-resubmit-btn');
     if (resubmitBtn) {
         // 只要作业还在就保留入口：参数优先用浏览器内存里的快照，没有就回
@@ -4603,7 +4622,7 @@ function renderJobTable() {
         tr.appendChild(text('td', 'mono', done + ' / ' + failed + ' / ' + counts.total));
         tr.appendChild(text('td', cutover ? '' : 'sec-note', cutover ? String(cutover) : '—'));
         if (cutover) tr.lastChild.style.cssText = 'color:var(--warn);font-weight:600';
-        tr.appendChild(text('td', '', job.created_at || '—'));
+        tr.appendChild(text('td', '', formatTime(job.created_at)));
         const opTd = text('td');
         const ops = document.createElement('div');
         ops.className = 'row-actions';
@@ -5560,7 +5579,7 @@ function relayRetainText(disk) {
     const until = Number(disk.retained_until) || 0;
     if (!until) return '';
     const now = Number(state.relayNow) || Math.floor(Date.now() / 1000);
-    const at = new Date(until * 1000).toLocaleString();
+    const at = formatTime(until);
     if (until <= now) {
         return '中间卷保留期已过（' + at + '），重试会重新打快照派生';
     }
@@ -6103,10 +6122,7 @@ function relayNodeBadge(state) {
 function relayEpochLabel(seconds) {
     const value = Number(seconds) || 0;
     if (!value) return '—';
-    const date = new Date(value * 1000);
-    const pad = num => String(num).padStart(2, '0');
-    return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
-        ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+    return formatTime(value, false);
 }
 
 function relayPoolNodes(pool, nodes) {

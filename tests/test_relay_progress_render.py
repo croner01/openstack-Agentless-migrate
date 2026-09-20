@@ -270,3 +270,36 @@ class RelayPhaseSemanticsRenderTest(unittest.TestCase):
             "const started = Number(volume.phase_since) || Number(volume.updated_at) || 0;",
             html,
         )
+
+
+class OverviewTimezoneRenderTest(unittest.TestCase):
+    """作业总览的墙上时间固定按 UTC+8 展示，不随浏览器/服务器时区漂移。"""
+
+    def setUp(self):
+        self.client = app_module.app.test_client()
+
+    def _html(self) -> str:
+        return self.client.get("/").get_data(as_text=True)
+
+    def test_format_time_uses_fixed_utc8_offset(self):
+        html = self._html()
+
+        # 固定偏移 + 用 getUTC* 计算：否则浏览器在 UTC 时会显示成 UTC 时间。
+        self.assertIn("const UTC8_OFFSET_SECONDS = 8 * 3600;", html)
+        self.assertIn("function utc8Date(value)", html)
+        self.assertIn("date.getUTCHours()", html)
+
+    def test_job_overview_columns_and_header_are_utc8(self):
+        html = self._html()
+
+        self.assertIn("<th>创建时间（UTC+8）</th>", html)
+        self.assertIn("formatTime(job.created_at)", html)
+        # 作业详情头部的「创建于」也必须走同一口径。
+        self.assertIn("' 台 · 创建于 ' + formatTime(job.created_at)", html)
+
+    def test_relay_timestamps_reuse_the_same_offset(self):
+        html = self._html()
+
+        self.assertIn("return formatTime(value, false);", html)
+        # 不能再走浏览器本地时区：toLocaleString 会跟着运行环境变。
+        self.assertNotIn("toLocaleString", html)

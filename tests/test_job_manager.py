@@ -964,13 +964,14 @@ class JobResumeTest(unittest.TestCase):
         job = self.manager.create_job([MigrationRow(vm_name="vm-a", target_az="az1")])
         job.status = JobStatus.FAILED
         job.interrupted = True
-        job.interrupted_at = "2026-09-19T00:00:00+00:00"
+        # 用固定基准时刻显式驱动保护期判断：早先这里把 interrupted_at 写成硬编码
+        # 日期、却拿真实 time.time() 当 now，测试会随挂钟走过保护期自然失败。
+        base = 1_700_000_000.0
+        job.interrupted_at = datetime.fromtimestamp(base, timezone.utc).isoformat()
 
-        fresh = self.manager.interrupted_job_ids(
-            now=time.time(), grace_seconds=24 * 3600
-        )
+        fresh = self.manager.interrupted_job_ids(now=base + 60, grace_seconds=24 * 3600)
         expired = self.manager.interrupted_job_ids(
-            now=time.time() + 48 * 3600, grace_seconds=24 * 3600
+            now=base + 48 * 3600, grace_seconds=24 * 3600
         )
 
         self.assertIn(job.id, fresh)
