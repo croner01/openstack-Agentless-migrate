@@ -180,6 +180,42 @@ class VmTask:
             volume.status == VolumeStatus.SUCCESS for volume in self.volumes
         )
 
+    def target_resource_ids(self) -> dict[str, list[str]]:
+        """本 VM 在目标云创建的资源，按 ``server``/``volume``/``port`` 归类去重。
+
+        失败 VM 的目标机/盘/端口是**故意保留**的：续跑要复用它们，重新打快照
+        派生 + 全量拷贝一块大容量盘动辄几小时。但用户确认放弃迁移时必须能把
+        它们一次性拆干净归还配额，否则「调整参数重新提交」会在目标云再建一套。
+
+        目标卷的来源有三处，缺一不可：``created_resources``（实例/端口/RBD 数据
+        卷）、``volumes[*].target_volume_id``（RBD 的系统盘由 Nova 随 BFV 隐式
+        创建，不在 created_resources 里）、``relay_disks[*].target_volume_id``
+        （中转机通道的目标卷）。``target_network_ports`` 不能当依据：它可能是
+        用户指定的既有端口，删了会误伤。
+        """
+        groups: dict[str, list[str]] = {"server": [], "volume": [], "port": []}
+
+        def add(kind: str, resource_id: Any) -> None:
+            text = str(resource_id or "").strip()
+            if kind in groups and text and text not in groups[kind]:
+                groups[kind].append(text)
+
+        for item in self.created_resources or []:
+            if isinstance(item, dict):
+                add(str(item.get("type") or "").strip().lower(), item.get("id"))
+                continue
+            kind, separator, resource_id = str(item or "").partition(":")
+            if separator:
+                add(kind.strip().lower(), resource_id)
+
+        add("server", self.target_server_id)
+        for volume in self.volumes or []:
+            add("volume", getattr(volume, "target_volume_id", ""))
+        for disk in self.relay_disks or []:
+            if isinstance(disk, dict):
+                add("volume", disk.get("target_volume_id"))
+        return groups
+
     def set_phase(self, phase: str) -> None:
         """记录阶段与进入时间：诊断页据此判断卡在某个阶段多久了。"""
         self.phase = phase

@@ -63,7 +63,7 @@ from relay_runtime import (
     sweep_all_runtimes,
 )
 from relay_secret import load_or_create_secret
-from state_machine import JobStatus, MigrationJob
+from state_machine import JobStatus, MigrationJob, VolumeStatus, VmStatus
 from openstack_utils import DIAG_VERSION
 
 
@@ -2091,9 +2091,94 @@ def api_vm_cutover(job_id: str, vm_name: str):
     return jsonify({"ok": True})
 
 
+def _vm_failed_disk_ids(vm: Any) -> set[str]:
+    """该 VM 当前可重试的失败盘 id：中转机读 relay_disks，RBD 直连读 volumes。
+
+    两条通道的盘数据结构不同（relay 是持久化的 dict，RBD 是 VolumeTask），页面
+    按通道读哪一份，这里就按哪一份判定，避免"页面上有重试按钮、后端却认不出
+    这块盘"。RBD 卷对外用 ``source_volume_id`` 当盘标识（与卷明细表一致）。
+    """
+    relay = [disk for disk in (vm.relay_disks or []) if isinstance(disk, dict)]
+    if relay:
+        return {
+            str(disk.get("volume_id") or "")
+            for disk in relay
+            if disk.get("status") == "failed" and str(disk.get("volume_id") or "")
+        }
+    return {
+        str(volume.source_volume_id)
+        for volume in (vm.volumes or [])
+        if volume.status == VolumeStatus.FAILED and volume.source_volume_id
+    }
+
+
+def _resource_entry_released(
+    item: Any, released_ids: set[tuple[str, str]]
+) -> bool:
+    """台账条目（``"type:id"`` 或 ``{"type","id"}``）是否已被释放。"""
+    if isinstance(item, dict):
+        kind = str(item.get("type") or "").strip().lower()
+        resource_id = str(item.get("id") or "").strip()
+    else:
+        kind, separator, resource_id = str(item or "").partition(":")
+        if not separator:
+            return False
+        kind = kind.strip().lower()
+        resource_id = resource_id.strip()
+    return bool(resource_id) and (kind, resource_id) in released_ids
+
+
+def _forget_released_target_resources(
+    vm: Any, released_ids: set[tuple[str, str]]
+) -> None:
+    """把已释放的目标资源从台账里摘掉，避免下轮重试指向已经不存在的卷/机。
+
+    只清"确实删掉了"的那部分：没删掉的资源仍留在台账里，页面才能继续展示、
+    用户才能再点一次释放。
+    """
+    vm.created_resources = [
+        item
+        for item in (vm.created_resources or [])
+        if not _resource_entry_released(item, released_ids)
+    ]
+    if ("server", str(vm.target_server_id or "")) in released_ids:
+        vm.target_server_id = ""
+    vm.target_network_ports = [
+        str(port)
+        for port in (vm.target_network_ports or [])
+        if ("port", str(port)) not in released_ids
+    ]
+    released_volumes = {
+        resource_id for kind, resource_id in released_ids if kind == "volume"
+    }
+    for volume in vm.volumes or []:
+        target_id = str(getattr(volume, "target_volume_id", "") or "")
+        if not target_id or target_id not in released_volumes:
+            continue
+        # 目标卷没了，台账里的偏移/成功状态全部失效：重试必须重新建卷再拷贝。
+        volume.target_volume_id = None
+        volume.target_rbd_name = None
+        volume.progress_percent = 0.0
+        volume.progress_label = ""
+        volume.throughput_mb_s = None
+        volume.status = VolumeStatus.FAILED
+        volume.error = "目标卷已被人工释放，重试会重新创建并拷贝"
+    for disk in vm.relay_disks or []:
+        if not isinstance(disk, dict):
+            continue
+        target_id = str(disk.get("target_volume_id") or "")
+        if target_id and target_id in released_volumes:
+            disk["target_volume_id"] = ""
+            disk["status"] = "failed"
+            disk["error"] = "目标卷已被人工释放，重试会重新创建并拷贝"
+
+
 @app.post("/api/jobs/<job_id>/vms/<vm_name>/disks/retry")
 def api_vm_disk_retry(job_id: str, vm_name: str):
-    """中转机通道：重试该 VM 的失败盘（其余盘已经在正常迁移）。
+    """重试该 VM 的失败盘（其余盘已经在正常迁移或已经完成，不重做）。
+
+    中转机通道与 RBD 直连通道共用这个入口：RBD 的失败盘重试只重拷那几块盘，
+    已经换入成功的目标卷不会被重写。
 
     请求体可选 ``{"volume_ids": [...]}``：只重试指定的失败盘，省略/空表示
     重试全部失败盘。重试会尽量沿用已建好的目标卷（按已拷字节续传），
@@ -2110,11 +2195,7 @@ def api_vm_disk_retry(job_id: str, vm_name: str):
     raw_ids = payload.get("volume_ids") or []
     if not isinstance(raw_ids, list):
         return jsonify({"ok": False, "error": "volume_ids 必须是数组"}), 400
-    failed_ids = {
-        str(disk.get("volume_id") or "")
-        for disk in vm.relay_disks or []
-        if disk.get("status") == "failed"
-    }
+    failed_ids = _vm_failed_disk_ids(vm)
     wanted = [str(item) for item in raw_ids if str(item)]
     unknown = [item for item in wanted if item not in failed_ids]
     if unknown:
@@ -2141,12 +2222,13 @@ def api_vm_disk_retry(job_id: str, vm_name: str):
 
 
 @app.post("/api/jobs/<job_id>/relay/disks/retry-all")
+@app.post("/api/jobs/<job_id>/disks/retry-all")
 def api_relay_disk_retry_all(job_id: str):
-    """一键重试本作业所有"等待失败盘重试"的 VM。
+    """一键重试本作业所有"等待失败盘重试"的 VM（两条通道都认）。
 
-    大批量作业里几十台 VM 各自散在「中转机通道」页签，逐台点重试太慢；
-    这里按 VM 维度把它们的全部失败盘排队，返回实际受理/跳过的清单。
-    只影响已经在等待重试的 VM，不会去动正在拷贝或已结束的盘。
+    大批量作业里几十台 VM 各自散在页签里，逐台点重试太慢；这里按 VM 维度把它们
+    的全部失败盘排队，返回实际受理/跳过的清单。只影响已经在等待重试的 VM，不会
+    去动正在拷贝或已结束的盘。
     """
     job = job_manager.get(job_id)
     if job is None:
@@ -2154,11 +2236,7 @@ def api_relay_disk_retry_all(job_id: str):
     requested: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     for vm in job.vms:
-        failed = [
-            str(disk.get("volume_id") or "")
-            for disk in vm.relay_disks or []
-            if disk.get("status") == "failed" and str(disk.get("volume_id") or "")
-        ]
+        failed = sorted(_vm_failed_disk_ids(vm))
         if not failed:
             continue
         if job_manager.request_disk_retry(job_id, vm.name, failed):
@@ -2243,6 +2321,113 @@ def api_vm_disk_release(job_id: str, vm_name: str):
     pending = [item for item in targets if item not in released_set]
     return jsonify(
         {"ok": True, "released": sorted(released_set), "pending": pending}
+    )
+
+
+@app.post("/api/jobs/<job_id>/vms/<vm_name>/resources/release")
+def api_vm_resources_release(job_id: str, vm_name: str):
+    """释放失败 VM 在目标云保留的资源（实例/云盘/端口），立即归还配额。
+
+    失败 VM 的目标资源默认保留：续跑要复用已拷贝好的目标卷，重打快照派生 +
+    全量拷贝一块大盘动辄几小时。只有在用户确认放弃迁移时才该释放——释放后目标
+    卷里的数据不可恢复，再迁移必须重新拷贝。
+
+    目标端凭据随请求带回（``profile_id`` 或 ``target_*`` 字段）：作业结束后进程
+    里不再持有云连接，和「继续未完成的盘」是同一套口径。
+    """
+    job = job_manager.get(job_id)
+    if job is None:
+        return jsonify({"ok": False, "error": "job 不存在"}), 404
+    vm = next((item for item in job.vms if item.name == vm_name), None)
+    if vm is None:
+        return jsonify({"ok": False, "error": "VM 不存在"}), 404
+    if vm.status == VmStatus.SUCCESS:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "该 VM 已迁移成功，目标机正在承载业务，不能释放目标资源",
+                }
+            ),
+            409,
+        )
+    if job.status == JobStatus.RUNNING or job_manager.is_worker_alive(job_id):
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "作业仍在运行：目标资源可能正被建机/拷贝占用，"
+                    "请先取消或等作业结束再释放",
+                }
+            ),
+            409,
+        )
+    groups = vm.target_resource_ids()
+    if not any(groups.values()):
+        return jsonify(
+            {
+                "ok": True,
+                "released": [],
+                "failed": [],
+                "message": "该 VM 没有登记可释放的目标端资源",
+            }
+        )
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
+    # 本接口只操作目标云：side 固定 target，不让请求体把它指到源端档案。
+    target_auth, auth_error = _auth_args_from_request_payload(
+        {**payload, "side": "target"}
+    )
+    if auth_error:
+        return jsonify({"ok": False, "error": auth_error}), 400
+    if not target_auth:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "缺少目标端凭据：请在「环境档案」选一个档案，"
+                    "或补填目标端认证信息",
+                }
+            ),
+            400,
+        )
+    try:
+        target_os = OpenStackUtils(target_auth)
+    except Exception as exc:  # noqa: BLE001 - 连不上云要如实回报
+        logging.exception("[MIGRATION] 释放目标资源时连接目标云失败 job=%s", job_id)
+        return jsonify({"ok": False, "error": f"连接目标云失败：{exc}"}), 502
+    try:
+        result = target_os.release_target_resources(
+            server_ids=groups["server"],
+            volume_ids=groups["volume"],
+            port_ids=groups["port"],
+        )
+    except Exception as exc:  # noqa: BLE001
+        logging.exception(
+            "[MIGRATION] 释放目标资源失败 job=%s vm=%s", job_id, vm_name
+        )
+        return jsonify({"ok": False, "error": f"释放失败：{exc}"}), 500
+
+    released_ids = {
+        (str(item.get("type") or ""), str(item.get("id") or ""))
+        for item in result.get("released", [])
+    }
+    _forget_released_target_resources(vm, released_ids)
+    job_manager.save_now()
+    failed_count = len(result.get("failed", []))
+    logging.info(
+        "[MIGRATION] VM %s 释放目标资源：成功 %s 项，失败 %s 项",
+        vm_name,
+        len(released_ids),
+        failed_count,
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "released": result.get("released", []),
+            "failed": result.get("failed", []),
+        }
     )
 
 

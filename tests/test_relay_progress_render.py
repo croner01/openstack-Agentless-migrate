@@ -18,7 +18,7 @@ class VmDiskSummaryRenderTest(unittest.TestCase):
         self.assertIn('id="vols-vm-disks"', html)
         # 卷拷贝页签只汇总 RBD 直连通道（vm.volumes）：中转机的盘由「中转机
         # 通道」页签负责，混进来会出现"汇总有数、下面的卷明细却是空的"。
-        self.assertIn("renderVmDiskSummary($('#vols-vm-disks'), rbdItems)", html)
+        self.assertIn("renderVmDiskSummary($('#vols-vm-disks'), rbdItems, { retry: true })", html)
         self.assertIn(".filter(item => item.disks.length);", html)
 
     def test_volume_tab_points_relay_jobs_at_the_relay_tab(self):

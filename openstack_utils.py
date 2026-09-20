@@ -65,6 +65,16 @@ def _instance_action_mentions(event: dict[str, Any], wanted: set[str]) -> bool:
     return any(item and item in text for item in wanted)
 
 
+def _unique_ids(values: Any) -> list[str]:
+    """规范化 id 列表：去重、去空白、保持原有顺序。"""
+    result: list[str] = []
+    for value in values or []:
+        text = str(value or "").strip()
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
 def relay_boot_volume_size(image_bytes: int, *, extra_gib: int = 10) -> int:
     """中转机启动卷大小：镜像大小 + extra_gib，向上取整到 GiB。"""
     size = int(image_bytes or 0) + int(extra_gib) * 1024**3
@@ -2153,6 +2163,187 @@ class OpenStackUtils:
                     exc,
                 )
         self.conn.compute.delete_server(server_id)
+
+    #: 释放失败 VM 的目标资源时，等待实例真正消失的上限（秒）。实例删了但
+    #: 卷还显示 in-use 是常态，卷删除本身还有 attachment-busy 重试兜底。
+    RELEASE_SERVER_TIMEOUT = 120.0
+    #: 单块目标卷的删除等待上限（秒）。
+    RELEASE_VOLUME_TIMEOUT = 300.0
+
+    def release_target_resources(
+        self,
+        *,
+        server_ids: list[str] | None = None,
+        volume_ids: list[str] | None = None,
+        port_ids: list[str] | None = None,
+        server_timeout: float | None = None,
+        volume_timeout: float | None = None,
+        poll_interval: float = 5.0,
+        sleeper=time.sleep,
+        monotonic=time.monotonic,
+    ) -> dict[str, list[dict[str, str]]]:
+        """按「实例 → 卷 → 端口」回收目标端资源，供放弃迁移的失败 VM 归还配额。
+
+        顺序不能反：实例不先删，卷还是 in-use，Cinder 会以 "must not be
+        attached" 拒绝删除；端口不先随实例解绑，Neutron 同样拒绝删除。
+
+        单个资源删不掉不中断整批——能清多少清多少，剩下的如实报给用户，让
+        人工只处理真正卡住的那几个。返回 ``{"released": [...], "failed": [...]}``，
+        每项形如 ``{"type", "id", "error"}``。
+
+        卷的残留挂载只自动卸载"本批要删的实例"或"已经消失的实例"：卷还挂在
+        别的实例上（说明人工把卷接去了别处）时宁可报错也不硬拆。
+        """
+        servers = _unique_ids(server_ids)
+        volumes = _unique_ids(volume_ids)
+        ports = _unique_ids(port_ids)
+        server_timeout = (
+            self.RELEASE_SERVER_TIMEOUT
+            if server_timeout is None
+            else max(0.0, float(server_timeout))
+        )
+        volume_timeout = (
+            self.RELEASE_VOLUME_TIMEOUT
+            if volume_timeout is None
+            else max(0.0, float(volume_timeout))
+        )
+        released: list[dict[str, str]] = []
+        failed: list[dict[str, str]] = []
+
+        for server_id in servers:
+            try:
+                self.delete_server(server_id, force=True)
+            except Exception as exc:  # noqa: BLE001 - 删不掉如实回报，继续清下一个
+                if self._is_not_found(exc):
+                    released.append({"type": "server", "id": server_id, "error": ""})
+                else:
+                    failed.append(
+                        {"type": "server", "id": server_id, "error": str(exc)[:300]}
+                    )
+                continue
+            if self._wait_server_gone(
+                server_id,
+                timeout=server_timeout,
+                poll_interval=poll_interval,
+                sleeper=sleeper,
+                monotonic=monotonic,
+            ):
+                released.append({"type": "server", "id": server_id, "error": ""})
+            else:
+                failed.append(
+                    {
+                        "type": "server",
+                        "id": server_id,
+                        "error": (
+                            f"删除后 {server_timeout:.0f}s 内实例仍未消失，"
+                            "它占用卷/端口的挂载关系可能还没释放"
+                        ),
+                    }
+                )
+
+        for volume_id in volumes:
+            try:
+                self.get_volume(volume_id)
+            except Exception as exc:  # noqa: BLE001 - 卷没了就是已经释放
+                if self._is_not_found(exc):
+                    released.append({"type": "volume", "id": volume_id, "error": ""})
+                else:
+                    failed.append(
+                        {"type": "volume", "id": volume_id, "error": str(exc)[:300]}
+                    )
+                continue
+            try:
+                self._clear_release_volume_attachments(
+                    volume_id, releasing_servers=set(servers)
+                )
+                self.delete_volume_wait(
+                    volume_id,
+                    timeout=volume_timeout,
+                    poll_interval=poll_interval,
+                    sleeper=sleeper,
+                    monotonic=monotonic,
+                )
+                released.append({"type": "volume", "id": volume_id, "error": ""})
+            except Exception as exc:  # noqa: BLE001 - 单卷失败不影响其余卷
+                if self._is_not_found(exc):
+                    released.append({"type": "volume", "id": volume_id, "error": ""})
+                else:
+                    failed.append(
+                        {"type": "volume", "id": volume_id, "error": str(exc)[:300]}
+                    )
+
+        for port_id in ports:
+            try:
+                self.delete_port(port_id)
+                released.append({"type": "port", "id": port_id, "error": ""})
+            except Exception as exc:  # noqa: BLE001
+                if self._is_not_found(exc):
+                    released.append({"type": "port", "id": port_id, "error": ""})
+                else:
+                    failed.append(
+                        {"type": "port", "id": port_id, "error": str(exc)[:300]}
+                    )
+
+        return {"released": released, "failed": failed}
+
+    def _wait_server_gone(
+        self,
+        server_id: str,
+        *,
+        timeout: float,
+        poll_interval: float,
+        sleeper,
+        monotonic,
+    ) -> bool:
+        """等实例真正消失；查询异常按"还在"处理（宁可多等也不抢删卷）。"""
+        deadline = monotonic() + timeout
+        while True:
+            try:
+                if not self.server_exists(server_id):
+                    return True
+            except Exception:  # noqa: BLE001 - 查询抖动不能当成"已删除"
+                pass
+            if monotonic() >= deadline:
+                return False
+            sleeper(poll_interval)
+
+    def _clear_release_volume_attachments(
+        self, volume_id: str, *, releasing_servers: set[str]
+    ) -> None:
+        """删卷前清掉残留挂载；卷挂在别的活实例上时抛错，不硬拆。"""
+        try:
+            attachments = self.volume_attachments(volume_id)
+        except Exception as exc:  # noqa: BLE001 - 读不到就交给删除重试兜底
+            logging.warning(
+                "[MIGRATION] 释放卷 %s 前查询挂载关系失败：%s", volume_id, exc
+            )
+            return
+        for item in attachments:
+            server_id = str(item.get("server_id") or "")
+            if server_id and self._server_exists_safe(server_id):
+                if server_id not in releasing_servers:
+                    raise RuntimeError(
+                        f"卷仍挂在实例 {server_id} 上（不是本 VM 要释放的目标机），"
+                        "请人工确认后再删除"
+                    )
+                self.detach_volume(server_id=server_id, volume_id=volume_id)
+                logging.info(
+                    "[MIGRATION] 释放卷 %s：先从实例 %s 卸载", volume_id, server_id
+                )
+                continue
+            attachment_id = str(item.get("attachment_id") or "")
+            if attachment_id and self.delete_volume_attachment_record(attachment_id):
+                logging.info(
+                    "[MIGRATION] 释放卷 %s：清理无主 attachment %s",
+                    volume_id,
+                    attachment_id,
+                )
+
+    def _server_exists_safe(self, server_id: str) -> bool:
+        try:
+            return bool(self.server_exists(server_id))
+        except Exception:  # noqa: BLE001 - 查不到按"还在"处理，宁可不拆
+            return True
 
     def wait_server_status(
         self,

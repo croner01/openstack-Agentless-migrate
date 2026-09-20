@@ -109,7 +109,7 @@ class RelayQueueRenderTest(unittest.TestCase):
         self.assertIn('id="relay-slot-waits"', html)
         self.assertIn('id="relay-retry-all"', html)
         self.assertIn("function relaySlotWaits(relay)", html)
-        self.assertIn("function retryAllFailedDisks()", html)
+        self.assertIn("function retryAllFailedDisks(buttonId)", html)
         self.assertIn("formatDuration(item.waited || 0)", html)
 
     def test_job_progress_report_card(self):

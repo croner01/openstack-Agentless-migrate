@@ -236,6 +236,10 @@ _FORM_SCALAR_FIELDS = (
     "relay_transfer_concurrency",
     "relay_disk_retry_wait_seconds",
     "relay_hole_mode",
+    # 时段限速：RBD 直连与中转机通道共用，两条通道都要能拿到这两个字段
+    # （以前只塞进了表单、没有进 options，等于没生效）。
+    "offpeak_window",
+    "offpeak_rate_limit_mb_s",
     "relay_full_verify",
     "relay_node_mode",
     "relay_slots_per_node",

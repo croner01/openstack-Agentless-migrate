@@ -154,6 +154,10 @@ RBD_CMD_TIMEOUT_SECONDS = 120.0
 #: 拷贝管道允许的"零字节"时长：超过即认为这条管道已经卡死。
 COPY_STALL_TIMEOUT_SECONDS = 300.0
 
+#: 时段限速的回读间隔（秒）：与中转机 agent 的令牌桶一致，跨时段切换足够及时，
+#: 又不会每个 chunk 都去查一次表。
+RATE_RECHECK_SECONDS = 5.0
+
 #: 超时统一按 Ceph 的 ETIMEDOUT(110) 上报，和 rbd 自己的超时退出码对齐。
 RBD_TIMEOUT_RC = 110
 
@@ -392,9 +396,10 @@ def pump_stream(
     *,
     total_bytes: Optional[int] = None,
     progress_cb: Optional[ProgressCallback] = None,
-    rate_limit_bytes_per_sec: Optional[float] = None,
+    rate_limit_bytes_per_sec: Optional[float | Callable[[], float | None]] = None,
     chunk_size: int = CHUNK_SIZE,
     progress_interval: float = PROGRESS_INTERVAL_SECONDS,
+    rate_recheck_seconds: float = RATE_RECHECK_SECONDS,
 ) -> int:
     """Forward a binary stream chunk by chunk with optional throttling.
 
@@ -402,11 +407,21 @@ def pump_stream(
     space is never consumed. ``progress_cb`` receives
     ``(bytes_copied, total_bytes, bytes_per_sec)`` at most every
     ``progress_interval`` seconds, plus one final call at EOF.
+
+    ``rate_limit_bytes_per_sec`` 可以是固定值，也可以是"当前速率"回读函数
+    （时段限速：``rate_limit.schedule_rate_provider`` 的产物）。函数每
+    ``rate_recheck_seconds`` 秒回读一次，返回 ``None``/``0`` 表示这一段不限速，
+    因此长拷贝跨进低谷时段时能自己降速、跨出时自己放开。
     """
     started = time.monotonic()
     copied = 0
     deadline = 0.0
     last_report = 0.0
+    rate_poll = 0.0
+    rate_provider = (
+        rate_limit_bytes_per_sec if callable(rate_limit_bytes_per_sec) else None
+    )
+    rate = None if rate_provider is not None else rate_limit_bytes_per_sec
 
     def report() -> None:
         elapsed = time.monotonic() - started
@@ -422,11 +437,16 @@ def pump_stream(
         writer.write(chunk)
         copied += len(chunk)
 
-        if rate_limit_bytes_per_sec and rate_limit_bytes_per_sec > 0:
+        if rate_provider is not None:
+            now = time.monotonic()
+            if now - rate_poll >= rate_recheck_seconds:
+                rate_poll = now
+                rate = rate_provider()
+        if rate and rate > 0:
             now = time.monotonic()
             if deadline < now:
                 deadline = now
-            deadline += len(chunk) / rate_limit_bytes_per_sec
+            deadline += len(chunk) / rate
             delay = deadline - time.monotonic()
             if delay > 0:
                 time.sleep(delay)

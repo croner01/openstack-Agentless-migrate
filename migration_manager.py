@@ -6,9 +6,11 @@ import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 from ceph_utils import COPY_GATE, CopyStalledError, StageImageMissingError
+# 时段限速：切换表与「当前速率」回读与中转机通道共用同一份实现。
+from relay_transfer import rate_schedule, schedule_rate_provider
 from config import default_vm_pass
 from migration_planner import (
     match_flavor,
@@ -281,12 +283,7 @@ class MigrationManager:
         # 8. copy/replace every volume
         self._set_phase(vm, VmStatus.COPYING_VOLUMES, "copying_volumes")
         self._check_stop()
-        self._copy_volumes(
-            vm,
-            max_workers=int(options.get("volume_concurrency") or 1),
-            rate_limit_mb_s=float(options.get("rate_limit_mb_s") or 0),
-            mover=mover,
-        )
+        self._copy_volumes_with_retry(vm, options, mover)
         self._check_stop()
         if not vm.can_start_target():
             raise RuntimeError("存在 RBD 替换失败的卷，已跳过目标 VM 开机")
@@ -1225,6 +1222,44 @@ class MigrationManager:
                 )
             self._sleep_with_stop(2.0)
 
+    def _await_rbd_disk_retry(
+        self, vm: VmTask, failed: list[VolumeTask]
+    ) -> list[VolumeTask]:
+        """RBD 直连通道的失败盘等待重试：只重做用户点选的那几块盘。
+
+        与中转机通道共用同一个等待循环（``_await_relay_disk_retry``）：状态同样
+        停在 ``awaiting_disk_retry``、页面同样按盘给「重试」、超时与取消语义一致；
+        差别只在盘的标识——RBD 的请求 id 是 ``source_volume_id``。
+        """
+        descriptors = [
+            {
+                "volume_id": volume.source_volume_id,
+                "error": volume.error or "",
+            }
+            for volume in failed
+        ]
+        chosen = self._await_relay_disk_retry(vm, descriptors)
+        wanted = {str(item.get("volume_id") or "") for item in chosen}
+        retry = [volume for volume in failed if volume.source_volume_id in wanted]
+        return retry or list(failed)
+
+    @staticmethod
+    def _copy_rate_provider(options: dict[str, Any]):
+        """时段限速：返回"当前速率"回读函数；没配时段就返回 None（用固定限速）。
+
+        切换表口径与中转机 agent 完全一致（``relay_transfer.rate_schedule``）：切换点
+        按绝对时刻算好，拷贝跨进/跨出低谷时段时自动换速，不需要重启拷贝。没填
+        时段、或两档速率都是 0 时返回 None，调用方退回 ``rate_limit_mb_s``。
+        """
+        base_mb = max(0.0, float(options.get("rate_limit_mb_s") or 0.0))
+        offpeak_mb = max(0.0, float(options.get("offpeak_rate_limit_mb_s") or 0.0))
+        schedule = rate_schedule(
+            base_mb * 1024 * 1024 or None,
+            offpeak_mb * 1024 * 1024 or None,
+            str(options.get("offpeak_window") or "").strip(),
+        )
+        return schedule_rate_provider(schedule)
+
     @staticmethod
     def _relay_transfer_workers(options: dict[str, Any]) -> int:
         """传输并发度：``relay_transfer_concurrency`` 缺省时沿用卷拷贝并发。
@@ -1704,10 +1739,19 @@ class MigrationManager:
         max_workers: int,
         rate_limit_mb_s: float = 0.0,
         mover=None,
-    ) -> None:
+        volumes: list[VolumeTask] | None = None,
+        rate_provider: Callable[[], float] | None = None,
+    ) -> list[VolumeTask]:
+        """拷贝/替换目标卷，返回其中仍然失败的卷（不抛异常给上层判死）。
+
+        ``volumes`` 缺省是 VM 上的全部卷；失败盘人工重试时只传那几块，已经成功的
+        盘不会再被重拷。``rate_provider`` 是时段限速用的"当前速率"回读函数（见
+        ``_copy_rate_provider``），没有时段限速时退化成固定速率。
+        """
         mover = mover or self._mover_for(vm)
-        rate_limit_bytes_per_sec = (
-            max(0.0, float(rate_limit_mb_s or 0.0)) * 1024 * 1024
+        targets = list(volumes if volumes is not None else vm.volumes)
+        rate_limit_bytes_per_sec = self._resolve_copy_rate(
+            rate_limit_mb_s, rate_provider
         )
 
         def copy_one(volume: VolumeTask) -> None:
@@ -1802,24 +1846,66 @@ class MigrationManager:
             )
             self._persist()
 
-        if max_workers <= 1 or len(vm.volumes) <= 1:
-            for volume in vm.volumes:
+        if max_workers <= 1 or len(targets) <= 1:
+            for volume in targets:
                 copy_one(volume)
                 self._check_stop()
-            return
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=max_workers
-        ) as executor:
-            futures = []
-            for volume in vm.volumes:
-                if not self._can_proceed():
-                    volume.status = VolumeStatus.FAILED
-                    volume.error = "迁移被停机信号中断"
-                    continue
-                futures.append(executor.submit(copy_one, volume))
-            for future in concurrent.futures.as_completed(futures):
-                future.result()
-            self._check_stop()
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers
+            ) as executor:
+                futures = []
+                for volume in targets:
+                    if not self._can_proceed():
+                        volume.status = VolumeStatus.FAILED
+                        volume.error = "迁移被停机信号中断"
+                        continue
+                    futures.append(executor.submit(copy_one, volume))
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
+                self._check_stop()
+        return [
+            volume
+            for volume in targets
+            if volume.status == VolumeStatus.FAILED
+        ]
+
+    def _copy_volumes_with_retry(
+        self,
+        vm: VmTask,
+        options: dict[str, Any],
+        mover: Any,
+    ) -> None:
+        """拷贝全部卷；失败盘不再连坐整台 VM，只等人工确认后重做这几块。
+
+        成功的盘保持 ``success``（目标卷里的数据已经完整，再拷一遍只是白烧几小时
+        带宽），失败盘进 ``AWAITING_DISK_RETRY``：页面按盘给「重试」，等待上限与
+        取消语义和中转机通道完全一致（同一个 ``relay_disk_retry_wait_seconds``）。
+        """
+        # 与中转机通道共用同一个作业级「失败盘等待重试」上限（0 = 不限时）。
+        self._disk_retry_wait = float(
+            options.get("relay_disk_retry_wait_seconds") or 0
+        )
+        copy_kwargs = {
+            "max_workers": int(options.get("volume_concurrency") or 1),
+            "rate_limit_mb_s": float(options.get("rate_limit_mb_s") or 0),
+            "mover": mover,
+            "rate_provider": self._copy_rate_provider(options),
+        }
+        failed = self._copy_volumes(vm, **copy_kwargs)
+        while failed:
+            retry = self._await_rbd_disk_retry(vm, failed)
+            failed = self._copy_volumes(vm, volumes=retry, **copy_kwargs)
+
+    @staticmethod
+    def _resolve_copy_rate(
+        rate_limit_mb_s: float,
+        rate_provider: Callable[[], float] | None = None,
+    ) -> float | Callable[[], float]:
+        """拷贝限速：有时段限速就用可回读的 provider，否则是固定字节/秒。"""
+        if rate_provider is not None:
+            return rate_provider
+        return max(0.0, float(rate_limit_mb_s or 0.0)) * 1024 * 1024
 
     # ---------- 迁移功能项：数据搬运器 ----------
 
@@ -1851,8 +1937,9 @@ class MigrationManager:
     def _precopy_volumes(self, vm: VmTask, options: dict[str, Any]) -> None:
         """源 VM 仍在运行时完成基像与增量轮次（仅增量模式调用）。"""
         self._set_phase(vm, VmStatus.PRECOPYING, "precopying")
-        rate_limit_bytes_per_sec = (
-            max(0.0, float(options.get("rate_limit_mb_s") or 0.0)) * 1024 * 1024
+        rate_limit_bytes_per_sec = self._resolve_copy_rate(
+            float(options.get("rate_limit_mb_s") or 0.0),
+            self._copy_rate_provider(options),
         )
         vm.delta_rounds_max = int(options.get("delta_rounds") or 0)
         vm.delta_threshold_bytes = int(

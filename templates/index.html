@@ -618,11 +618,15 @@ body.wizard-view .toast-box { bottom: 92px; }
                     <div id="jobtab-vols" class="hidden">
                         <div class="card-body">
                             <div class="sec-note hidden" id="vols-rbd-note" style="margin-bottom:8px"></div>
+                            <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
+                                <button class="btn btn-sm" id="rbd-retry-all">↻ 重试全部失败盘</button>
+                                <span class="sec-note">把本作业所有「等待失败盘重试」的 VM 一次性排队重试（只重做已失败的盘，已换入的卷不重拷）</span>
+                            </div>
                             <div id="vols-rbd-body">
                                 <div class="section-lbl" style="margin-top:0">每台虚拟机的云盘</div>
                                 <table class="vol-table" style="width:100%">
-                                    <thead><tr><th>VM</th><th>VM 状态</th><th>云盘</th><th>完成</th><th>失败</th><th title="未落终态的盘：排队中 / 拷贝中 / 增量已就绪待切换">进行中</th><th>合计容量</th></tr></thead>
-                                    <tbody id="vols-vm-disks"><tr><td colspan="7" class="empty-box">暂无数据</td></tr></tbody>
+                                    <thead><tr><th>VM</th><th>VM 状态</th><th>云盘</th><th>完成</th><th>失败</th><th title="未落终态的盘：排队中 / 拷贝中 / 增量已就绪待切换">进行中</th><th>合计容量</th><th>操作</th></tr></thead>
+                                    <tbody id="vols-vm-disks"><tr><td colspan="8" class="empty-box">暂无数据</td></tr></tbody>
                                 </table>
                                 <div class="section-lbl">卷明细</div>
                                 <table class="vol-table" style="width:100%">
@@ -849,6 +853,9 @@ body.wizard-view .toast-box { bottom: 92px; }
                                     <div><label class="form-label">单卷限速 (MiB/s，0 不限)</label><input class="fld mono" type="number" min="0" step="any" name="rate_limit_mb_s" value="0"></div>
                                     <div><label class="form-label">默认 VM 密码</label><input class="fld" type="password" name="admin_password" autocomplete="new-password" placeholder="留空则随机生成"></div>
                                     <div><label class="form-label">目标卷类型</label><input class="fld mono" name="target_volume_type" placeholder="留空使用目标默认"></div>
+                                    <div><label class="form-label" title="出现失败盘时，其余盘先传完，然后等人工在作业详情点「重试」。RBD 直连与中转机通道同一口径，且只重做被点选的那几块盘。0 = 等到人工处理为止（可按「取消作业」中断）。">失败盘等待重试 (秒)</label><input class="fld mono" type="number" min="0" name="relay_disk_retry_wait_seconds" value="0" placeholder="0 = 不限时"></div>
+                                    <div><label class="form-label" title="低谷时段（例如 22:00-06:00），可追加时区偏移 @+08:00；不写偏移按平台本地时区算。留空 = 全天用「单卷限速」。RBD 直连与中转机通道都生效，长拷贝跨时段会自动切换速率。">低谷限速时段</label><input class="fld mono" name="offpeak_window" placeholder="22:00-06:00@+08:00"></div>
+                                    <div><label class="form-label" title="低谷时段内的单卷限速（MiB/s）。留空或 0 = 低谷不限速；时段外仍用「单卷限速」。">低谷时段限速 (MiB/s)</label><input class="fld mono" type="number" min="0" step="any" name="offpeak_rate_limit_mb_s" placeholder="0 = 不限"></div>
                                 </div>
                                 <div id="wiz-delta-wrap" data-cfg-group="delta" style="margin-top:12px">
                                     <div class="form-grid cols-4">
@@ -902,9 +909,6 @@ body.wizard-view .toast-box { bottom: 92px; }
                                     <div><label class="form-label" title="池里没有空闲中转机时的等待上限，临时池与常驻池都听这个值：0 = 不限时，池里还有在线节点就一直排队；填正数则等满该秒数仍拿不到槽位才失败。">等待空闲槽位 (秒)</label><input class="fld mono" type="number" min="0" name="relay_slot_wait_seconds" value="1800" placeholder="0 = 不限时"></div>
                                     <div><label class="form-label" title="挂载 / 卸载卷到中转机的等待上限。留空用平台默认 600 秒；若宿主机热插盘失败（卷状态却仍是 available）会被识别出来，清理残留后自动重试 1 次。0 = 不限时。">挂载超时 (秒)</label><input class="fld mono" type="number" min="0" name="relay_attach_ready_timeout" placeholder="600（默认）"></div>
                                     <div><label class="form-label" title="同时挂载并拷贝几块盘。每块盘占源端/目标端各一个中转机槽位，实际并发受池容量限制；限速是每块盘各自计的，并发调大等于总带宽翻倍。留空则沿用「单台卷拷贝并发」。">传输并发（挂载+拷贝）</label><input class="fld mono" type="number" min="1" max="8" name="relay_transfer_concurrency" placeholder="沿用卷拷贝并发"></div>
-                                    <div><label class="form-label" title="出现失败盘时，其余盘先传完，然后等人工在作业详情点「重试」。0 = 等到人工处理为止（可按「取消作业」中断）。">失败盘等待重试 (秒)</label><input class="fld mono" type="number" min="0" name="relay_disk_retry_wait_seconds" value="0" placeholder="0 = 不限时"></div>
-                                    <div><label class="form-label" title="低谷时段（例如 22:00-06:00），可追加时区偏移 @+08:00；不写偏移按平台本地时区算。留空 = 全天用「单卷限速」。">低谷限速时段</label><input class="fld mono" name="offpeak_window" placeholder="22:00-06:00@+08:00"></div>
-                                    <div><label class="form-label" title="低谷时段内的单卷限速（MiB/s）。留空或 0 = 低谷不限速；跨时段的长拷贝会自动切换速率。">低谷时段限速 (MiB/s)</label><input class="fld mono" type="number" min="0" step="any" name="offpeak_rate_limit_mb_s" placeholder="0 = 不限"></div>
                                     <div><label class="form-label">空洞模式</label>
                                         <select class="sel" name="relay_hole_mode" style="width:100%">
                                             <option value="skip" selected>skip（空盘最快，依赖空白卷）</option>
@@ -4162,6 +4166,19 @@ function renderVmTable(vms) {
             ops.appendChild(syncBtn);
             ops.appendChild(cutoverBtn);
         }
+        // 失败 VM 的目标资源是故意保留的（续跑复用），只有确认放弃迁移才释放；
+        // 成功 VM 的目标机正在承载业务，绝不能出现在这里。
+        if (['failed', 'cancelled', 'preflight_failed', 'awaiting_disk_retry'].includes(vm.status)
+            && hasReleasableTargetResources(vm)) {
+            const releaseBtn = text('button', 'btn btn-sm btn-danger-ghost', '释放目标资源');
+            releaseBtn.type = 'button';
+            releaseBtn.title = '删除目标端保留的实例/云盘/端口，归还配额（数据不可恢复）';
+            releaseBtn.addEventListener('click', ev => {
+                ev.stopPropagation();
+                openReleaseTargetResourcesConfirm(vm.name);
+            });
+            ops.appendChild(releaseBtn);
+        }
         opTd.appendChild(ops);
         tr.appendChild(opTd);
 
@@ -4177,7 +4194,7 @@ function renderVolumeTable(vms) {
     const rbdItems = (vms || [])
         .map(vm => ({ vm, disks: vm.volumes || [] }))
         .filter(item => item.disks.length);
-    renderVmDiskSummary($('#vols-vm-disks'), rbdItems);
+    renderVmDiskSummary($('#vols-vm-disks'), rbdItems, { retry: true });
     const relayVmCount = (vms || []).filter(vm => (vm.relay_disks || []).length).length;
     const note = $('#vols-rbd-note');
     if (note) {
@@ -5176,7 +5193,10 @@ function initRelayPanel() {
     });
 
     if ($('#relay-retry-all')) {
-        $('#relay-retry-all').addEventListener('click', retryAllFailedDisks);
+        $('#relay-retry-all').addEventListener('click', () => retryAllFailedDisks('relay-retry-all'));
+    }
+    if ($('#rbd-retry-all')) {
+        $('#rbd-retry-all').addEventListener('click', () => retryAllFailedDisks('rbd-retry-all'));
     }
 }
 
@@ -5299,12 +5319,12 @@ function jobProgressReport(relay, diskRows, vms) {
 }
 
 /* 一键重试全部失败盘：批量作业里几十台 VM 逐台点太慢。 */
-async function retryAllFailedDisks() {
+async function retryAllFailedDisks(buttonId) {
     if (!state.jobId) return;
-    const btn = $('#relay-retry-all');
+    const btn = $('#' + (buttonId || 'relay-retry-all'));
     if (btn) btn.disabled = true;
     try {
-        const res = await fetch(`/api/jobs/${state.jobId}/relay/disks/retry-all`, { method: 'POST' });
+        const res = await fetch(`/api/jobs/${state.jobId}/disks/retry-all`, { method: 'POST' });
         const json = await res.json();
         if (!json.ok) throw new Error(json.error || '重试失败');
         const count = (json.requested || []).length;
@@ -5449,8 +5469,9 @@ async function retryVmDisk(vmName, volumeIds) {
         title: '重试失败盘',
         html: '<ul class="impact-list" style="list-style:none;margin:0">'
             + '<li>VM <b class="mono">' + escapeHtml(vmName) + '</b>：重试 ' + label + '</li>'
-            + '<li>已完成的盘不会重传；目标卷按已拷字节续传，保留了中间卷的盘会直接复用派生卷</li>'
-            + '<li>源机在迁移期间保持关机，重试后仍会在全部盘完成后建目标机</li></ul>',
+            + '<li>已完成的盘不会重传：中转机通道按已拷字节续传并复用保留的派生卷，'
+            + 'RBD 直连只重拷勾选的这几块盘</li>'
+            + '<li>源机在迁移期间保持关机，全部盘完成后才会建/起目标机</li></ul>',
         okText: '开始重试',
         onOk: async () => {
             closeModal();
@@ -5527,6 +5548,115 @@ async function releaseVmDisk(vmName, volumeIds) {
     });
 }
 
+/* 失败 VM 在目标云还留着多少可释放的资源（实例/云盘/端口）。
+   云盘要合并三个来源：created_resources（RBD 数据卷）、volumes（RBD 系统盘由
+   Nova 随 BFV 隐式创建，不在 created_resources 里）、relay_disks（中转机目标卷）。 */
+function releasableTargetCounts(vm) {
+    const counts = { server: 0, volume: 0, port: 0 };
+    const volumes = new Set();
+    (vm.created_resources || []).forEach(item => {
+        let kind = '';
+        let id = '';
+        if (typeof item === 'string') {
+            const parts = item.split(':');
+            kind = parts[0];
+            id = parts.slice(1).join(':');
+        } else if (item) {
+            kind = item.type;
+            id = item.id;
+        }
+        kind = String(kind || '').toLowerCase();
+        id = String(id || '');
+        if (!id) return;
+        if (kind === 'volume') volumes.add(id);
+        else if (kind === 'server') counts.server += 1;
+        else if (kind === 'port') counts.port += 1;
+    });
+    (vm.volumes || []).forEach(v => { if (v && v.target_volume_id) volumes.add(String(v.target_volume_id)); });
+    (vm.relay_disks || []).forEach(d => { if (d && d.target_volume_id) volumes.add(String(d.target_volume_id)); });
+    counts.volume = volumes.size;
+    return counts;
+}
+
+function hasReleasableTargetResources(vm) {
+    const counts = releasableTargetCounts(vm || {});
+    return Boolean(counts.server || counts.volume || counts.port);
+}
+
+/* 释放失败 VM 在目标云保留的实例/云盘/端口：放弃迁移时归还配额。
+   目标资源默认保留是为了续跑复用（重拷一块大盘动辄几小时），所以删除必须由
+   人工确认；删除需要目标端凭据，凭据和「继续未完成的盘」一样由前端带回。 */
+function openReleaseTargetResourcesConfirm(vmName) {
+    const jobId = state.currentJob && state.currentJob.id;
+    if (!jobId) return;
+    const vm = (state.currentJob.vms || []).find(item => item.name === vmName) || {};
+    const counts = releasableTargetCounts(vm);
+    const parts = [];
+    if (counts.server) parts.push(counts.server + ' 台实例');
+    if (counts.volume) parts.push(counts.volume + ' 块云盘');
+    if (counts.port) parts.push(counts.port + ' 个端口');
+    const profileOptions = (state.profiles || [])
+        .map(p => '<option value="' + escapeHtml(p.profile_id) + '">' + escapeHtml(p.name) + '</option>')
+        .join('');
+    const credentialsHint = profileOptions
+        ? '<p class="sec-note" style="margin:12px 0 4px">删除需要目标端凭据：选择环境档案，'
+            + '或使用「新建迁移」向导里已填写的目标端认证信息。</p>'
+            + '<select id="cm-release-profile" class="confirm-input">'
+            + '<option value="">（不使用档案，用向导里的目标端认证）</option>'
+            + profileOptions + '</select>'
+        : '<p class="sec-note" style="margin:12px 0 0">还没有环境档案：请先到「环境档案」页创建，'
+            + '或到「新建迁移」向导填入目标端认证信息后再释放。</p>';
+    openConfirm({
+        title: '释放目标端资源：' + vmName,
+        html: '<ul class="impact-list" style="list-style:none;margin:0">'
+            + '<li>将删除目标端保留的 ' + escapeHtml(parts.join('、')) + '</li>'
+            + '<li><b>云盘数据不可恢复</b>：之后再迁移必须重新拷贝</li>'
+            + '<li>源端失败盘保留的派生卷/快照不受影响，可在「卷拷贝」页单独释放</li></ul>'
+            + credentialsHint,
+        requireInput: vmName,
+        okText: '释放资源',
+        onOk: async () => {
+            const select = $('#cm-release-profile');
+            const profileId = select ? select.value : '';
+            // 选了档案就只用档案凭据：向导表单里可能还留着别的云的认证信息，
+            // 表单值优先于档案，混着发会把删除请求打到错误的云。
+            const payload = profileId
+                ? { side: 'target', profile_id: profileId }
+                : Object.assign(readAuth('target'), { side: 'target' });
+            if (!profileId && !payload.auth_url) {
+                toast('请选择目标环境档案，或先在「新建迁移」向导里填写目标端认证信息', 'error');
+                return;
+            }
+            closeModal();
+            try {
+                const res = await fetch(
+                    '/api/jobs/' + encodeURIComponent(jobId) + '/vms/'
+                    + encodeURIComponent(vmName) + '/resources/release',
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                const json = await res.json().catch(() => ({}));
+                if (!res.ok || !json.ok) throw new Error(json.error || ('HTTP ' + res.status));
+                const failures = json.failed || [];
+                if (failures.length) {
+                    console.warn('释放目标资源未完成项', failures);
+                    toast('已释放 ' + (json.released || []).length + ' 项，'
+                        + failures.length + ' 项未清掉：'
+                        + failures.slice(0, 2).map(item => item.id + '（' + (item.error || '未知原因') + '）').join('；'),
+                        'error');
+                } else {
+                    toast('目标端资源已释放：共 ' + (json.released || []).length + ' 项', 'success');
+                }
+                startPolling();
+            } catch (err) {
+                toast('释放失败：' + err.message, 'error');
+            }
+        }
+    });
+}
+
 /* items: [{vm, disks}]，disk 既可以是 relay_disks 的条目，也可以是 VolumeTask。 */
 function renderVmDiskSummary(tb, items, opts) {
     if (!tb) return;
@@ -5593,12 +5723,18 @@ function relayDiskRoleAction(role, kind) {
 }
 
 /* 只在"等待重试"、且这块盘确实失败时给重试按钮，避免和正在跑的传输抢盘。 */
+/* RBD 直连的盘是 VolumeTask（source_volume_id），中转机是 relay_disks（volume_id）。 */
+function diskVolumeId(disk) {
+    return String((disk && (disk.volume_id || disk.source_volume_id)) || '');
+}
+
 function diskRetryButton(vm, disk) {
     if (vm.status !== 'awaiting_disk_retry') return null;
-    if (!relayDiskFailed(disk) || !disk.volume_id) return null;
+    const volumeId = diskVolumeId(disk);
+    if (!relayDiskFailed(disk) || !volumeId) return null;
     return makeDiskBtn(vm.name, relayDiskRoleAction(disk.role, 'retry'),
-        'btn-primary', [disk.volume_id], retryVmDisk,
-        (disk.error ? disk.error + ' · ' : '') + disk.volume_id);
+        'btn-primary', [volumeId], retryVmDisk,
+        (disk.error ? disk.error + ' · ' : '') + volumeId);
 }
 
 /* 失败保留期内给释放入口：不必为了归还配额而取消整个任务。 */
@@ -5611,7 +5747,7 @@ function diskReleaseButton(vm, disk) {
 
 function diskRetryCell(vm, disks) {
     const td = text('td');
-    const failed = disks.filter(disk => relayDiskFailed(disk) && disk.volume_id);
+    const failed = disks.filter(disk => relayDiskFailed(disk) && diskVolumeId(disk));
     if (!failed.length) {
         td.appendChild(text('span', 'sec-note', '—'));
         return td;
@@ -5625,7 +5761,7 @@ function diskRetryCell(vm, disks) {
         });
         if (failed.length > 1) {
             td.appendChild(makeDiskBtn(vm.name, '全部重试', 'btn-primary',
-                failed.map(disk => disk.volume_id), retryVmDisk, '重试全部失败盘'));
+                failed.map(disk => diskVolumeId(disk)), retryVmDisk, '重试全部失败盘'));
         }
     } else if (!retained.length) {
         td.appendChild(text('span', 'sec-note', '等待其余盘完成'));

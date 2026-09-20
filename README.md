@@ -465,6 +465,48 @@ preflight（`migration_manager._prepare_target_resources`），逐卷逐端口�
   是宿主机本地的，随机 sleep 既不能决定调度落到哪台机器，又会让每台 VM 平白
   多等（1000 台按期望值约多花 8 小时），性价比为负；真要削峰应放在作业调度层。
 
+### 云盘级失败重试（两条通道共用，本期实施）
+
+背景：一次真实作业里 3 块盘并发拷贝，其中 2 块失败后整台 VM 直接判死，另外
+1 块已经传完的目标卷被一起丢弃，重跑又得烧几小时带宽。现在**盘失败不再连坐整台
+机器**，只重做用户点选的那几块：
+
+- 失败盘把 VM 停在 `awaiting_disk_retry`（两条通道一致），页面按盘给「重试」
+  按钮，勾选后只重拷这几块；已成功的盘保持 `success`，不会再拷一遍。
+- 等待上限沿用**同一个作业级字段**「失败盘等待重试 (秒)」
+  （`relay_disk_retry_wait_seconds`，0 = 不限时），RBD 直连与中转机共用；
+  等待期间「取消作业 / 平台停机」能立刻打断。
+- RBD 直连的盘标识是 `source_volume_id`（与「卷明细」表一致）；中转机是
+  `relay_disks[*].volume_id`。`GET /api/jobs/<id>/diagnose` 与页面统一按通道读。
+- 表单里这两个字段（`relay_disk_retry_wait_seconds`、`offpeak_window`、
+  `offpeak_rate_limit_mb_s`）已从「中转机参数」移到共享的「作业级参数」段。
+
+### 失败 VM 的目标资源释放（本期实施）
+
+失败 VM 的目标机/云盘/端口是**故意保留**的（续跑要复用已拷好的目标卷，重打
+快照派生 + 全量拷贝一块大盘动辄几小时），但用户确认放弃迁移时必须有地方归还
+配额，否则「调整参数重新提交」会在目标云再建一套。VM 列表里失败/取消的 VM
+现在带 **「释放目标资源」** 按钮：
+
+- `POST /api/jobs/<job_id>/vms/<vm_name>/resources/release`，JSON 体带目标端
+  凭据（`profile_id` 或 `target_*` 字段 + `side`）：作业结束后进程里不再持有云
+  连接，凭据口径与「继续未完成的盘」一致；
+- 释放顺序固定为 **实例 → 云盘 → 端口**：实例不先删，卷还是 `in-use`，
+  Cinder 会以 `must not be attached` 拒绝删除；端口不先随实例解绑，Neutron
+  同样拒绝。删除走 `os-force_delete`（见上文「删除一律硬删」）；
+- 卷的残留挂载只自动卸载"本批要删的实例"或"已经消失的实例"；卷还挂在别的
+  实例上时直接报错，绝不硬拆；
+- 单个资源删不掉**不中断整批**：能清多少清多少，响应里逐项列出
+  `released`/`failed`（含原因），没删掉的仍留在台账里可以再点一次；
+- 成功迁移的 VM **禁止**释放（目标机正在承载业务，返回 409）；作业运行中
+  也返回 409；
+- 释放成功后同步清理台账：`created_resources`、`target_server_id`、
+  `target_network_ports`，并把对应 `volumes[*]`/`relay_disks[*]` 的目标卷指针与
+  拷贝进度重置（状态置 `failed`），避免下轮续跑指向已经不存在的卷。
+- **注意两处释放入口的区别**：本节的按钮删的是**目标端**资源（实例/云盘/端口）；
+  「卷拷贝」页的「释放中间卷」删的是**源端**派生卷/快照（保目标卷已写入的
+  字节）。放弃迁移时两者通常都要点。
+
 ## 批量迁移（清单、策略模板、规则映射）
 
 大批量迁移的痛点是"选 VM"和"选参数"要重复点很多次。这一节的能力都落在
@@ -523,10 +565,11 @@ preflight（`migration_manager._prepare_target_resources`），逐卷逐端口�
 - 「中转机通道」页签新增 **等待中转机槽位（排队中）** 表：卷、侧（源/目标）、
   FIFO **位置**、已等待、等待上限、原因（`relay_orchestrator.slot_wait_snapshot`
   经 `/api/jobs/<id>/relay` 的 `slot_waits` 暴露），池满时不用去翻日志。
-- 新增 **「↻ 重试全部失败盘」**：`POST /api/jobs/<id>/relay/disks/retry-all`
-  把所有处于 `awaiting_disk_retry` 的 VM 一次性排队（已不在等待重试的 VM 会被
-  跳过并在响应里列出）。注意它会**覆盖**该 VM 上一次已排队的选择（等价于
-  "重试这块 VM 的全部失败盘"）。
+- 新增 **「↻ 重试全部失败盘」**：`POST /api/jobs/<id>/disks/retry-all`
+  （旧路径 `/relay/disks/retry-all` 仍兼容）把所有处于 `awaiting_disk_retry`
+  的 VM 一次性排队（已不在等待重试的 VM 会被跳过并在响应里列出）。**两条通道
+  共用**：中转机读 `relay_disks`，RBD 直连读 `volumes` 里 `failed` 的盘。注意它
+  会**覆盖**该 VM 上一次已排队的选择（等价于"重试这块 VM 的全部失败盘"）。
 - 页签顶部新增 **作业进度报表**：VM 完成/失败/待人工重试台数、云盘完成度、
   进行中与排队盘数、中转机忙碌/建机中台数、实时吞吐汇总。
 
@@ -542,14 +585,19 @@ preflight（`migration_manager._prepare_target_resources`），逐卷逐端口�
   重复的 `vm_name` 也会被标出来。预览响应不再丢 `mode`/`start_target`，
   并带回 `channel`/`target_network`/`target_volume_type`/`rate_limit_mb_s`。
 
-### 时段限速
+### 时段限速（RBD 直连与中转机通道共用）
 
-- 中转机表单新增 **低谷限速时段**（`offpeak_window`，如 `22:00-06:00`，
-  可加 `@+08:00` 指定时区偏移；不写按平台本地时区）与
+- 作业表单的「作业级参数」段新增 **低谷限速时段**（`offpeak_window`，如
+  `22:00-06:00`，可加 `@+08:00` 指定时区偏移；不写按平台本地时区）与
   **低谷时段限速**（`offpeak_rate_limit_mb_s`，MiB/s，0/留空 = 低谷不限速）。
-- 平台按**绝对时刻**算出未来 48 小时的切换表（`relay_transfer.rate_schedule`）
-  随任务下发给中转机 agent；agent 的令牌桶每 5s 回读一次当前速率，因此跨时段
-  的长拷贝会自动切换，且不同时区的节点不会在错误的时段限速。
+  这两个字段是**作业级**的：RBD 直连与中转机两条通道都生效，不是中转机专属。
+- 平台按**绝对时刻**算出未来 48 小时的切换表（`relay_transfer.rate_schedule`）：
+  - 中转机通道把切换表下发给 agent，agent 的令牌桶每 5s 回读一次当前速率；
+  - RBD 直连通道由 `ceph_utils.pump_stream` 在拷贝循环里每 5s 回读一次
+    （`rate_limit_bytes_per_sec` 支持传入"当前速率"回调，`None`/0 = 该段不限速），
+    增量预拷贝（基线全量 + 各轮 diff）走同一入口。
+  因此跨时段的长拷贝会自动换速，且不同时区的节点不会在错误的时段限速；
+  没配时段、或两档速率都是 0 时退回固定 `rate_limit_mb_s`。
   旧版本 agent 忽略该字段（退化为单卷限速），新节点由 bootstrap 自动升级。
 
 ### 未做（后续可评估）
@@ -559,6 +607,13 @@ preflight（`migration_manager._prepare_target_resources`），逐卷逐端口�
   与权限模型，本期不动。
 - **逐 VM 限速**：`rate_limit_mb_s` 仍是作业级；Excel 的逐行限速列已能解析，
   但要让搬运器按 VM 取速率还需要改数据面参数下发。
+- **RBD 直连的「续跑 / 增量基线复用」**：`POST /api/jobs/<id>/resume` 仍只对
+  中转机通道开放，RBD 直连作业返回 400 并提示改用「调整参数重新提交」。原因
+  是 RBD 直连重跑会**再建一套**目标机/数据卷，而中转机通道复用的是已经存在、
+  台账里留有偏移的目标卷。RBD 侧本期只补齐了「云盘级失败重拷贝」（见上文），
+  足以避免"单盘失败连坐整台 VM、重拷几小时"；要做到中断续跑需要让建目标卷/
+  建机变成幂等（复用 `created_resources` 与 `target_server_id`），属于核心流程
+  改造，留待后续评估。
 
 ## 中转机空洞跳过（sparse copy）
 
@@ -629,6 +684,12 @@ preflight（`migration_manager._prepare_target_resources`），逐卷逐端口�
   在途卷台账（各阶段已等待多久），以及与该作业相关的日志尾部和服务最近日志；
   `hints` 字段把“在排队等名额 / 卡在打快照派生 / 中转机异常”等结论直接写成
   人读的句子。作业详情的「诊断卡点」按钮就是这个接口的渲染结果；
+- `POST /api/jobs/<job_id>/vms/<vm_name>/disks/retry`：重试该 VM 的失败盘
+  （请求体可选 `volume_ids`，省略/空 = 全部失败盘）。两条通道共用：只重做指定
+  的失败盘，已成功的目标卷不会被重写；
+- `POST /api/jobs/<job_id>/vms/<vm_name>/resources/release`：释放该失败 VM 在
+  目标端保留的实例/云盘/端口（JSON 体带目标端凭据），逐项返回
+  `released`/`failed`；成功迁移的 VM 返回 409；
 - `GET /api/jobs`：作业列表，只返回摘要（`vm_count` + `vm_status_counts`），
   避免历史作业一多列表响应体线性膨胀；需要完整展开时用 `?full=1`；
 - `POST /api/preview`：上传 Excel 返回行预览；
