@@ -131,8 +131,6 @@ button { font-family: inherit; font-size: 13px; cursor: pointer; }
 .nav-item svg { width: 15px; height: 15px; flex-shrink: 0; }
 .nav-item:hover { background: rgba(255,255,255,.06); color: #e2e8f0; }
 .nav-item.active { background: rgba(37,99,235,.28); color: #fff; font-weight: 600; }
-.nav-badge { margin-left: auto; font-size: 10px; padding: 1px 6px; border-radius: 99px; background: var(--danger); color: var(--on-accent); font-weight: 600; display: none; }
-.nav-badge.show { display: inline-block; }
 .sidebar-foot { margin-top: auto; padding: 12px 16px; border-top: 1px solid rgba(255,255,255,.08); font-size: 11px; color: #64748b; display: flex; align-items: center; gap: 7px; }
 .dot-ok { width: 7px; height: 7px; border-radius: 50%; background: #34d399; box-shadow: 0 0 8px rgba(52,211,153,.6); }
 .dot-bad { width: 7px; height: 7px; border-radius: 50%; background: #f87171; box-shadow: 0 0 8px rgba(248,113,113,.6); }
@@ -491,7 +489,7 @@ body.wizard-view .toast-box { bottom: 92px; }
         <div class="nav-group-label">作业</div>
         <button class="nav-item" data-nav="jobs">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 14l4-4 3 3 5-6"/></svg>
-            作业总览<span class="nav-badge" id="nav-fail-badge">0</span>
+            作业总览
         </button>
         <button class="nav-item" data-nav="wizard">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/></svg>
@@ -544,10 +542,10 @@ body.wizard-view .toast-box { bottom: 92px; }
                     <button class="btn btn-primary" onclick="startNewMigration()">＋ 新建迁移</button>
                 </div>
                 <div class="stat-grid">
-                    <button class="stat-card" data-filter="running"><div class="num" id="stat-running">0</div><div class="lbl">运行中</div></button>
-                    <button class="stat-card" data-filter="warn"><div class="num" id="stat-warn">0</div><div class="lbl">待处理（含待切换）</div></button>
-                    <button class="stat-card" data-filter="completed"><div class="num" id="stat-success">0</div><div class="lbl">已完成</div></button>
-                    <button class="stat-card hot" data-filter="failed"><div class="num" id="stat-failed">0</div><div class="lbl">失败 / 已取消</div></button>
+                    <button class="stat-card" data-filter="running" title="状态为运行中的任务数"><div class="num" id="stat-running">0</div><div class="lbl">运行中</div></button>
+                    <button class="stat-card" data-filter="warn" title="任务仍在运行、且有 VM 停在需要人工决策的停点上（待切换 / 待重试失败盘 / 失败）；点开按同一口径过滤。数字是任务数，台数明细见副标题与列表"><div class="num" id="stat-warn">0</div><div class="lbl">待人工处理</div><div class="lbl" id="stat-warn-note" style="font-size:11px;margin-top:0"></div></button>
+                    <button class="stat-card" data-filter="completed" title="全部 VM 都迁移成功的任务数（有 VM 失败的任务算「失败 / 已取消」）"><div class="num" id="stat-success">0</div><div class="lbl">已完成</div></button>
+                    <button class="stat-card hot" data-filter="failed" title="状态为失败或已取消的任务数；只要有 VM 失败（含预检失败）任务就判失败"><div class="num" id="stat-failed">0</div><div class="lbl">失败 / 已取消</div></button>
                 </div>
                 <div class="alert-strip hidden" id="alert-strip"></div>
                 <div class="card">
@@ -564,7 +562,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                     </div>
                     <table class="table">
                         <thead><tr>
-                            <th>Job ID</th><th>状态</th><th>VM（成/败/总）</th><th>待切换</th><th>创建时间（UTC+8）</th><th style="text-align:right">操作</th>
+                            <th>Job ID</th><th>状态</th><th>VM 台数（成/败/总）</th><th>待人工处理</th><th>创建时间（UTC+8）</th><th style="text-align:right">操作</th>
                         </tr></thead>
                         <tbody id="job-table-body"><tr><td colspan="6" class="empty-box">加载中…</td></tr></tbody>
                     </table>
@@ -599,7 +597,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                         <div class="toolbar">
                             <select class="sel" id="vm-state-filter" style="width:130px">
                                 <option value="">全部状态</option><option value="running">进行中</option>
-                                <option value="awaiting_cutover">待切换</option><option value="failed">失败</option><option value="success">成功</option>
+                                <option value="awaiting_cutover">待切换</option><option value="awaiting_disk_retry">待重试</option><option value="failed">失败</option><option value="success">成功</option>
                             </select>
                             <input class="search-input" id="vm-search" placeholder="搜索 VM 名称…">
                             <div class="spacer"></div>
@@ -823,7 +821,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                         <div class="table-scroll" id="wiz-vm-scroll">
                             <table class="table">
                                 <thead><tr>
-                                    <th style="width:28px"><input type="checkbox" id="wiz-ck-all"></th>
+                                    <th style="width:28px"><input type="checkbox" id="wiz-ck-all" title="勾选 / 取消当前清单（含筛选结果）里的全部 VM；源项目还有未加载的 VM 时会先补拉完整清单再勾选"></th>
                                     <th>VM 名称</th><th>电源状态</th><th>可用区</th><th>规格</th><th>镜像</th><th>盘</th><th>源网卡</th>
                                 </tr></thead>
                                 <tbody id="wiz-vm-rows"><tr><td colspan="8" class="empty-box">先在上方加载源 VM，或解析 Excel 清单</td></tr></tbody>
@@ -930,37 +928,6 @@ body.wizard-view .toast-box { bottom: 92px; }
                                 </div>
                             </div>
                         </details>
-
-                        <div class="card" style="margin-bottom:10px">
-                            <div class="card-body">
-                                <div class="section-lbl" style="margin-top:0">迁移策略模板 <span class="sec-note">参数快照 + 规则映射；批量迁移时一次套用，逐台仍可覆盖</span></div>
-                                <div class="toolbar" style="border:none;padding:0 0 8px">
-                                    <select class="sel" id="policy-select" style="width:260px"><option value="">选择策略模板…</option></select>
-                                    <button type="button" class="btn btn-sm btn-primary" id="policy-apply">套用到本作业</button>
-                                    <button type="button" class="btn btn-sm" id="policy-save">保存当前参数为模板</button>
-                                    <button type="button" class="btn btn-sm btn-danger-ghost" id="policy-delete">删除模板</button>
-                                    <div class="spacer"></div>
-                                    <span class="count" id="policy-hint">未加载</span>
-                                </div>
-                                <div class="sec-note" style="margin:0 0 8px">规则映射：按源 VM 名称正则 / AZ / 状态 / 镜像 / 规格 / 盘数匹配，批量落到目标 AZ、镜像、规格、网络与通道。先「预览命中」确认台数，再「应用到清单」。</div>
-                                <div class="table-scroll">
-                                    <table class="table">
-                                        <thead><tr>
-                                            <th style="width:40px">启用</th><th>规则名</th><th>源名称正则</th><th>源 AZ</th><th>源状态</th><th>源规格</th><th>最少盘数</th>
-                                            <th>目标 AZ</th><th>目标镜像</th><th>目标规格</th><th>目标网络</th><th>通道</th><th style="text-align:right">命中</th>
-                                        </tr></thead>
-                                        <tbody id="policy-rules-body"><tr><td colspan="13" class="empty-box">暂无规则：点「＋ 新增规则」，或从策略模板里套用</td></tr></tbody>
-                                    </table>
-                                </div>
-                                <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
-                                    <button type="button" class="btn btn-sm" id="policy-rule-add">＋ 新增规则</button>
-                                    <button type="button" class="btn btn-sm" id="policy-rule-preview">预览命中</button>
-                                    <button type="button" class="btn btn-sm btn-primary" id="policy-rule-apply">应用到清单</button>
-                                    <button type="button" class="btn btn-sm" id="policy-rule-remove">删除末行</button>
-                                    <span class="sec-note" id="policy-rule-hint"></span>
-                                </div>
-                            </div>
-                        </div>
 
                         <div class="card" style="margin-bottom:10px">
                             <div class="card-body">
@@ -1328,10 +1295,6 @@ const state = {
     vmFilters: {},
     //: 清单渐进渲染的行数上限：几千台一次性建 DOM 会把页面卡死。
     vmRowLimit: 300,
-    //: 迁移策略模板（参数快照 + 规则映射）。
-    policies: [],
-    //: 当前编辑中的规则映射（来自模板或手工新增）。
-    policyRules: [],
     sourceNetError: '',
     sourceNetFetching: false,
     sourceServerLoading: false,
@@ -1340,6 +1303,9 @@ const state = {
     jobId: null,
     pollTimer: null,
     currentJob: null,
+    //: 作业详情 VM 表的勾选（按 VM 名）：轮询重绘会重建 DOM，勾选必须落在 state 上。
+    vmCheckedNames: new Set(),
+    vmCheckedJobId: null,
     //: 当前作业的中转机运行时快照（/relay 的 relay 字段）。VM 列表的进度列和
     //: VM 抽屉都复用它，避免为了看一块盘的实时进度反复请求或切页签。
     relayPayload: null,
@@ -1718,7 +1684,7 @@ function resetWizard() {
     state.sourceServerFilter = '';
     const vmSearch = $('#source-vm-search');
     if (vmSearch) vmSearch.value = '';
-    // 多维筛选与规则/策略也要复位，否则"新建迁移"会带着上一批的过滤条件。
+    // 多维筛选也要复位，否则"新建迁移"会带着上一批的过滤条件。
     state.vmFilters = {};
     state.vmRowLimit = 300;
     ['#vm-filter-az', '#vm-filter-status', '#vm-filter-flavor', '#vm-filter-image', '#vm-filter-disks']
@@ -1728,8 +1694,6 @@ function resetWizard() {
     });
     const excelErrors = $('#excel-errors');
     if (excelErrors) { excelErrors.classList.add('hidden'); excelErrors.textContent = ''; }
-    state.policyRules = [];
-    renderPolicyRules();
     renderPlanPreview();
     const vmHint = $('#wiz-vm-hint');
     if (vmHint) vmHint.textContent = '';
@@ -2185,9 +2149,28 @@ async function diagTarget() {
 }
 
 /* ═══════════ 源 VM 列表（步骤3）═══════════ */
+/* 合并清单并按 server_id 去重：marker 翻页期间源端有 VM 新建/删除时，相邻
+   两页可能带上同一台；重复行会让"已加载 N 台"虚高，勾选与规划行也跟着重复。 */
+function mergeSourceServers(existing, incoming) {
+    const seen = new Set();
+    const merged = [];
+    (existing || []).concat(incoming || []).forEach(server => {
+        if (!server) return;
+        const key = server.server_id ? 'id:' + server.server_id : 'row:' + merged.length;
+        if (seen.has(key)) return;
+        seen.add(key);
+        merged.push(server);
+    });
+    return merged;
+}
+
 async function loadSourceServers(reset, options) {
     if (state.sourceServerLoading) return;
     const fetchAll = Boolean(options && options.all);
+    // 续拉（append）：带游标只追加下一段，不清空已加载部分。服务端单次有
+    // MIGRATION_SOURCE_VM_ALL_LIMIT 上限，到顶时游标非空，需要靠它继续取剩余清单。
+    const append = Boolean(options && options.append);
+    const rebuilt = reset || (fetchAll && !append);
     state.sourceServerLoading = true;
     const buttons = [$('#load-source-vms'), $('#load-all-source-vms')].filter(Boolean);
     buttons.forEach(btn => { btn.disabled = true; });
@@ -2196,16 +2179,16 @@ async function loadSourceServers(reset, options) {
         const payload = Object.assign(authPayload('source'), {
             search,
             all: fetchAll,
-            marker: (reset || fetchAll) ? '' : (state.sourceServersNextMarker || '')
+            marker: rebuilt ? '' : (state.sourceServersNextMarker || '')
         });
         const data = await postJson('/api/source-vms', payload);
-        if (reset || fetchAll) {
+        if (rebuilt) {
             state.sourceServers = [];
             state.sourceServersNextMarker = null;
+            state.vmRowLimit = 300;
         }
-        state.sourceServers = state.sourceServers.concat(data.servers || []);
+        state.sourceServers = mergeSourceServers(state.sourceServers, data.servers || []);
         state.sourceServersNextMarker = data.next_marker || null;
-        state.vmRowLimit = 300;
         refreshVmFilterOptions();
         renderSourceServers();
         const count = (data.servers || []).length;
@@ -2219,9 +2202,23 @@ async function loadSourceServers(reset, options) {
     }
 }
 
-/* 一次拉全量：按 marker 在服务端翻页，批量迁移时省掉几十次「加载更多」。 */
+/* 一次拉全量：按 marker 在服务端翻页，批量迁移时省掉几十次「加载更多」。
+   服务端单次上限拉满时返回的游标非空，这里继续按游标追加，直到整个项目拉完；
+   否则超过上限的 VM 永远取不到（再点一次也只会重拉同一批）。 */
 async function loadAllSourceServers() {
     await loadSourceServers(true, { all: true });
+    await completeSourceServerList();
+}
+
+/* 把还没加载的清单页按游标补齐；已拉完或这一轮没有进展时立刻返回。 */
+async function completeSourceServerList() {
+    let rounds = 0;
+    while (state.sourceServersNextMarker && rounds < 50) {
+        rounds += 1;
+        const before = state.sourceServers.length;
+        await loadSourceServers(false, { all: true, append: true });
+        if (state.sourceServers.length <= before) break;
+    }
 }
 
 /* 通配符匹配：只认 * 与 ?，其余字符按字面量，避免用户输入的正则把页面炸掉。 */
@@ -2270,15 +2267,21 @@ function refreshVmFilterOptions() {
         const current = sel.value;
         sel.innerHTML = '';
         sel.appendChild(new Option(label, ''));
-        Array.from(new Set(values.filter(Boolean))).sort().forEach(value => {
+        const options = Array.from(new Set(values.filter(Boolean))).sort();
+        options.forEach(value => {
             sel.appendChild(new Option(value, value));
         });
-        sel.value = current;
+        // 旧值在新清单里已经不存在（换了项目/换了检索词）时必须回落成"不过滤"：
+        // 否则下拉显示"全部 AZ…"，而内部仍按旧值过滤，清单会卡在"匹配 0 台"
+        // 且下拉里再也找不到这个值，勾选/全选就什么都勾不上。
+        sel.value = options.indexOf(current) >= 0 ? current : '';
     };
     fill('#vm-filter-az', state.sourceServers.map(s => s.availability_zone), '全部 AZ…');
     fill('#vm-filter-status', state.sourceServers.map(s => s.status), '全部状态…');
     fill('#vm-filter-flavor', state.sourceServers.map(s => (s.flavor || {}).name), '全部规格…');
     fill('#vm-filter-image', state.sourceServers.map(s => s.image_name), '全部镜像…');
+    // 下拉重建后立刻回读：state.vmFilters 必须与界面上看到的一致。
+    readVmFilters();
 }
 
 function readVmFilters() {
@@ -2311,6 +2314,7 @@ function renderSourceServers() {
     }
     updateSourceNetBanner();
     updateVmCheckAllState();
+    updateVmSelVisibleLabel(shown);
     if (hint) {
         hint.textContent = state.sourceServersNextMarker
             ? '源项目还有更多 VM 未加载：可「⇩ 一次拉全量」或「加载更多」，也可以按回车在源项目内检索。'
@@ -2408,16 +2412,26 @@ function updateSelCount() {
     $('#wiz-sel-count').textContent = state.selectedServerIds.size;
 }
 
-async function setServerSelected(server, checked, options) {
+/* 只改「勾了哪些 VM」这份状态，不碰网卡取数：取数要几秒，不能挡着勾选落地。
+   勾选后由调用方 markSourceNetPending + 局部重绘，再按需补网卡信息。 */
+function setServerSelected(server, checked) {
     if (checked) {
-        if (!state.selectedServerIds.has(server.server_id)) {
-            state.selectedServerIds.add(server.server_id);
-            await addSelectedSourceServer(server, options);
+        if (state.selectedServerIds.has(server.server_id)) {
+            return previewRowForServer(server.server_id);
         }
-    } else {
-        state.selectedServerIds.delete(server.server_id);
-        removePreviewRowByServerId(server.server_id);
+        state.selectedServerIds.add(server.server_id);
+        return addSelectedSourceServerSync(server);
     }
+    state.selectedServerIds.delete(server.server_id);
+    removePreviewRowByServerId(server.server_id);
+    return null;
+}
+
+/* 拉取中的网卡信息在行内显示「获取中…」并禁用刷新/重试按钮，避免一次全选
+   触发重复请求；由发起取数的调用方用 try/finally 清掉。 */
+function markSourceNetPending(pending) {
+    state.sourceNetFetching = Boolean(pending);
+    updateSourceNetBanner();
 }
 
 function updateVmCheckAllState() {
@@ -2431,9 +2445,41 @@ function updateVmCheckAllState() {
         && shown.some(server => state.selectedServerIds.has(server.server_id));
 }
 
+/* 「勾选当前筛选结果」按钮带上待勾选台数：全选的作用范围（当前筛选结果，
+   可能只是已加载的一页）应该一眼可见，而不是点完才发现没勾全。 */
+function updateVmSelVisibleLabel(shown) {
+    const btn = $('#vm-sel-visible');
+    if (!btn) return;
+    const list = shown || filteredSourceServers();
+    const pending = list.filter(server => !state.selectedServerIds.has(server.server_id)).length;
+    // 清单没加载完时按钮不能因为"当前结果已全勾"就禁用：还得能再点一次去补拉。
+    const canComplete = Boolean(state.sourceServersNextMarker) && !sourceScopeNarrowed();
+    btn.textContent = pending
+        ? '勾选当前筛选结果（' + pending + ' 台）'
+        : (canComplete ? '补拉剩余清单并全选' : '当前结果已全部勾选');
+    btn.disabled = !pending && !canComplete;
+    btn.title = state.sourceServersNextMarker
+        ? '源项目还有更多 VM 未加载；没做检索/筛选时点它会先补拉完整清单再勾选'
+        : '勾选当前清单（含筛选结果）里的全部 VM';
+}
+
 async function toggleSourceServer(server, checkbox) {
-    await setServerSelected(server, checkbox.checked);
-    // 勾选只影响这一行：整表重建在大清单上会明显卡顿，这里只刷本行。
+    if (!checkbox.checked) {
+        setServerSelected(server, false);
+        // 取消勾选同样只刷本行，避免整表重建。
+        updateSourceRow(server);
+        return;
+    }
+    const row = setServerSelected(server, true);
+    // 先刷本行（勾上 + 网卡列转「获取中…」），再等取数；否则点了要等几秒才见反应。
+    markSourceNetPending(true);
+    updateSourceRow(server);
+    try {
+        await fillSourceNetworksForRows(row ? [row] : null);
+    } finally {
+        markSourceNetPending(false);
+    }
+    if (state.wizStep === 4) renderPlan();
     updateSourceRow(server);
 }
 
@@ -2449,8 +2495,22 @@ function updateSourceRow(server) {
     updateSourceNetBanner();
 }
 
-/* 全选只作用于当前过滤出来的清单，并真正生成规划行 */
+/* 清单是否被用户显式缩小过（名称检索 / 多维筛选）。缩小时勾选范围就是当前
+   结果；没缩小时"全选"应当覆盖整个源项目，而不是只覆盖已加载的那一页。 */
+function sourceScopeNarrowed() {
+    const f = state.vmFilters || {};
+    return Boolean((state.sourceServerFilter || '').trim()
+        || f.az || f.status || f.flavor || f.image || f.minDisks || f.hideBusy);
+}
+
+/* 全选/勾选当前筛选结果：作用于当前过滤出来的清单，并真正生成规划行。
+   清单还没加载完（默认「加载 VM」只取一页）且用户没缩小范围时，先补拉完
+   整个源项目再勾选——否则"全选"只能勾到已加载的那几十上百台。 */
 async function bulkToggleSourceServers(checked) {
+    if (checked && state.sourceServersNextMarker && !sourceScopeNarrowed()) {
+        toast('源项目还有更多 VM 未加载，正在补拉完整清单后再全选…', 'success');
+        await completeSourceServerList();
+    }
     const targets = filteredSourceServers().filter(server => checked
         ? !state.selectedServerIds.has(server.server_id)
         : state.selectedServerIds.has(server.server_id));
@@ -2469,14 +2529,33 @@ async function bulkToggleSourceServers(checked) {
         ));
     }
     updateSelCount();
+    if (!checked) {
+        if (state.wizStep === 4) renderPlan();
+        renderSourceServers();
+        toast('已取消 ' + targets.length + ' 台源 VM', 'success');
+        return;
+    }
+    // 勾选状态不依赖网卡数据：先把整表勾上（网卡列显示「获取中…」），再去取数。
+    // 反过来先 await 取数再重绘，几百台时复选框会晚 3-5s 才变勾。
+    markSourceNetPending(true);
+    renderSourceServers();
     let missing = 0;
-    if (checked) missing = (await fillSourceNetworksForRows()).missing;
+    try {
+        missing = (await fillSourceNetworksForRows()).missing;
+    } finally {
+        markSourceNetPending(false);
+    }
     if (state.wizStep === 4) renderPlan();
     renderSourceServers();
-    if (checked && missing) {
+    if (missing) {
         toast('已勾选 ' + targets.length + ' 台，其中 ' + missing + ' 台未取到网卡信息，可在行内点「重试」', 'error');
+    } else if (state.sourceServersNextMarker) {
+        // 还有没加载完的 VM（检索/筛选缩小了范围，或超出服务端上限）：说清范围，
+        // 免得以为"全选"已经把整个源项目勾上了。
+        toast('已勾选当前结果的 ' + targets.length + ' 台；源项目还有更多 VM 未加载，'
+            + '可先「⇩ 一次拉全量」再全选', 'error');
     } else {
-        toast((checked ? '已勾选 ' : '已取消 ') + targets.length + ' 台源 VM', 'success');
+        toast('已勾选 ' + targets.length + ' 台源 VM', 'success');
     }
 }
 
@@ -2533,16 +2612,6 @@ function buildPreviewRowForServer(server) {
 
 function addSelectedSourceServerSync(server) {
     return buildPreviewRowForServer(server);
-}
-
-async function addSelectedSourceServer(server, options) {
-    const deferNetworks = Boolean(options && options.deferNetworks);
-    const row = buildPreviewRowForServer(server);
-    if (!row) return;
-    if (!deferNetworks) {
-        await fillSourceNetworksForRows([row]);
-    }
-    if (state.wizStep === 4) renderPlan();
 }
 
 /* 步骤③ 每台 VM 的资源获取状态；失败可在行内重试 */
@@ -3164,371 +3233,6 @@ function autoMapNetworks() {
     toast(mapped ? '自动映射完成，新增 ' + mapped + ' 个网卡' : '没有可自动匹配的网卡，请手动选择', mapped ? 'success' : 'error');
 }
 
-/* ═══════════ 迁移策略模板 / 规则映射（步骤④）═══════════ */
-
-/* 与后端 migration_policies.POLICY_PARAM_FIELDS 保持一致：策略只带这些作业级
-   字段，凭据类字段永远不入库（test_migration_policies 会校验两边同步）。 */
-const POLICY_PARAM_FIELDS = [
-    'data_channel', 'vm_concurrency', 'volume_concurrency', 'rate_limit_mb_s',
-    'target_volume_type', 'delta_rounds', 'delta_threshold_mb', 'delta_interval_seconds',
-    'cutover_mode', 'volume_ready_timeout',
-    'relay_node_mode', 'relay_platform_url', 'relay_agent_install', 'relay_data_port',
-    'relay_slots_per_node', 'relay_max_nodes', 'relay_min_nodes',
-    'relay_idle_scale_down_hours', 'relay_ready_timeout', 'relay_heartbeat_interval',
-    'relay_heartbeat_timeout', 'relay_copy_retries', 'relay_stall_timeout',
-    'relay_slot_wait_seconds', 'relay_attach_ready_timeout', 'relay_transfer_concurrency',
-    'relay_disk_retry_wait_seconds', 'relay_full_verify', 'relay_hole_mode',
-    'offpeak_window', 'offpeak_rate_limit_mb_s',
-    'relay_source_size', 'relay_target_size', 'relay_source_image', 'relay_source_flavor',
-    'relay_source_az', 'relay_source_network', 'relay_source_subnet',
-    'relay_source_volume_type', 'relay_source_system_volume_type',
-    'relay_source_data_floating_network', 'relay_target_image', 'relay_target_flavor',
-    'relay_target_az', 'relay_target_network', 'relay_target_subnet',
-    'relay_target_volume_type', 'relay_target_system_volume_type',
-    'relay_target_data_floating_network'
-];
-
-function currentPolicyId() {
-    const sel = $('#policy-select');
-    return sel ? sel.value : '';
-}
-
-function policyById(policyId) {
-    return (state.policies || []).find(item => item.policy_id === policyId);
-}
-
-function renderPolicyOptions() {
-    const sel = $('#policy-select');
-    if (!sel) return;
-    const current = sel.value;
-    sel.innerHTML = '';
-    sel.appendChild(new Option('选择策略模板…', ''));
-    (state.policies || []).forEach(policy => {
-        const label = policy.name + '（' + Object.keys(policy.params || {}).length + ' 项参数'
-            + ((policy.rules || []).length ? ' · ' + policy.rules.length + ' 条规则' : '') + '）';
-        sel.appendChild(new Option(label, policy.policy_id));
-    });
-    sel.value = current;
-    const hint = $('#policy-hint');
-    if (hint) hint.textContent = (state.policies || []).length
-        ? '共 ' + state.policies.length + ' 个模板' : '还没有模板：填好参数后点「保存当前参数为模板」';
-}
-
-async function loadPolicies() {
-    try {
-        const res = await fetch('/api/policies');
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || '加载失败');
-        state.policies = data.policies || [];
-        renderPolicyOptions();
-    } catch (err) {
-        const hint = $('#policy-hint');
-        if (hint) hint.textContent = '策略模板加载失败：' + err.message;
-    }
-}
-
-/* 按 name 回填向导表单：勾选框走 checked，下拉走 setSelectValue（option 还没
-   载入时挂起等待，避免浏览器把值清空）。 */
-function setWizardFieldByName(name, value) {
-    const nodes = $$('#view-wizard [name="' + name + '"]');
-    nodes.forEach(el => {
-        if (el.type === 'checkbox' || el.type === 'radio') {
-            el.checked = (value === true || String(value).toLowerCase() === 'true'
-                || String(value) === '1' || String(value).toLowerCase() === 'on');
-            return;
-        }
-        if (el.tagName === 'SELECT') {
-            setSelectValue(el, value == null ? '' : String(value));
-            return;
-        }
-        el.value = value == null ? '' : String(value);
-    });
-}
-
-function collectPolicyParams() {
-    const params = {};
-    POLICY_PARAM_FIELDS.forEach(name => {
-        const el = $('#view-wizard [name="' + name + '"]');
-        if (!el) return;
-        const value = (el.type === 'checkbox') ? el.checked : (el.value || '');
-        if (value === '' || value === false) return;
-        params[name] = value;
-    });
-    return params;
-}
-
-function applyPolicy(policy) {
-    if (!policy) return;
-    Object.entries(policy.params || {}).forEach(([name, value]) => {
-        setWizardFieldByName(name, value);
-    });
-    state.policyRules = JSON.parse(JSON.stringify(policy.rules || []));
-    renderPolicyRules();
-    refreshChecklistUI();
-    toast('已套用策略「' + policy.name + '」：'
-        + Object.keys(policy.params || {}).length + ' 项参数、'
-        + (policy.rules || []).length + ' 条规则', 'success');
-}
-
-async function saveCurrentPolicy() {
-    const name = (window.prompt('保存为策略模板，名称：') || '').trim();
-    if (!name) return;
-    collectPolicyRules();
-    const payload = {
-        name: name,
-        params: collectPolicyParams(),
-        rules: state.policyRules || []
-    };
-    try {
-        const res = await fetch('/api/policies', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || '保存失败');
-        await loadPolicies();
-        const sel = $('#policy-select');
-        if (sel) sel.value = data.policy.policy_id;
-        toast('策略模板已保存：' + name, 'success');
-    } catch (err) {
-        toast('策略保存失败：' + err.message, 'error');
-    }
-}
-
-async function deleteSelectedPolicy() {
-    const policyId = currentPolicyId();
-    const policy = policyById(policyId);
-    if (!policy) { toast('先在下拉里选择要删除的模板', 'error'); return; }
-    if (!window.confirm('删除策略模板「' + policy.name + '」？已提交的作业不受影响。')) return;
-    try {
-        const res = await fetch('/api/policies/' + encodeURIComponent(policyId), { method: 'DELETE' });
-        const data = await res.json();
-        if (!data.ok) throw new Error(data.error || '删除失败');
-        await loadPolicies();
-        toast('已删除策略：' + policy.name, 'success');
-    } catch (err) {
-        toast('删除策略失败：' + err.message, 'error');
-    }
-}
-
-/* ---------- 规则映射 ---------- */
-
-function newPolicyRule() {
-    return { name: '', enabled: true, match: {}, target: {} };
-}
-
-function ruleTargetOptions(field) {
-    const catalog = state.targetCatalog || {};
-    if (field === 'az') {
-        return [{ value: '', label: '（不改）' }].concat(
-            (catalog.availability_zones || []).map(az => ({ value: az.id, label: az.name })));
-    }
-    if (field === 'image') {
-        return [{ value: '', label: '（不改）' }].concat(
-            (catalog.images || []).map(img => ({ value: img.name, label: img.name })));
-    }
-    if (field === 'flavor') {
-        return [{ value: '', label: '（不改）' }].concat(
-            (catalog.flavors || []).map(f => ({ value: f.name, label: f.name })));
-    }
-    if (field === 'network') {
-        return [{ value: '', label: '（不改）' }].concat(
-            (catalog.networks || []).map(net => ({ value: net.name || net.id, label: net.name || net.id })));
-    }
-    return [
-        { value: '', label: '（不改）' },
-        { value: 'rbd', label: 'RBD 直连' },
-        { value: 'relay', label: '中转机' }
-    ];
-}
-
-function renderPolicyRules() {
-    const tb = $('#policy-rules-body');
-    if (!tb) return;
-    const rules = state.policyRules || [];
-    tb.innerHTML = '';
-    if (!rules.length) {
-        tb.innerHTML = '<tr><td colspan="13" class="empty-box">暂无规则：点「＋ 新增规则」，或从策略模板里套用</td></tr>';
-        updateRuleHits();
-        return;
-    }
-    rules.forEach((rule, index) => {
-        const tr = document.createElement('tr');
-        const cell = (value, field, placeholder) => {
-            const td = text('td');
-            const input = document.createElement('input');
-            input.className = 'fld';
-            input.style.width = '100%';
-            input.value = value == null ? '' : value;
-            input.placeholder = placeholder || '';
-            input.dataset.ruleIndex = String(index);
-            input.dataset.ruleField = field;
-            input.addEventListener('input', () => { collectPolicyRules(); updateRuleHits(); });
-            td.appendChild(input);
-            return td;
-        };
-        const selectCell = (field, value) => {
-            const td = text('td');
-            const sel = document.createElement('select');
-            sel.className = 'sel';
-            sel.style.width = '100%';
-            sel.dataset.ruleIndex = String(index);
-            sel.dataset.ruleField = field;
-            ruleTargetOptions(field).forEach(opt => sel.appendChild(new Option(opt.label, opt.value)));
-            sel.value = value || '';
-            sel.addEventListener('change', () => { collectPolicyRules(); updateRuleHits(); });
-            td.appendChild(sel);
-            return td;
-        };
-        const enabledTd = text('td');
-        const ck = document.createElement('input');
-        ck.type = 'checkbox';
-        ck.checked = rule.enabled !== false;
-        ck.dataset.ruleIndex = String(index);
-        ck.dataset.ruleField = 'enabled';
-        ck.addEventListener('change', () => { collectPolicyRules(); updateRuleHits(); });
-        enabledTd.appendChild(ck);
-        tr.appendChild(enabledTd);
-        tr.appendChild(cell(rule.name, 'name', '规则名（可空）'));
-        const match = rule.match || {};
-        tr.appendChild(cell(match.name_regex, 'match.name_regex', '如 ^web-'));
-        tr.appendChild(cell(match.az, 'match.az', '源 AZ'));
-        tr.appendChild(cell(match.status, 'match.status', 'ACTIVE'));
-        tr.appendChild(cell(match.flavor, 'match.flavor', '源规格'));
-        tr.appendChild(cell(match.min_disks, 'match.min_disks', '如 2'));
-        const target = rule.target || {};
-        tr.appendChild(selectCell('target.az', target.az));
-        tr.appendChild(selectCell('target.image', target.image));
-        tr.appendChild(selectCell('target.flavor', target.flavor));
-        tr.appendChild(selectCell('target.network', target.network));
-        tr.appendChild(selectCell('target.channel', target.channel));
-        const hitTd = text('td', 'mono', '—');
-        hitTd.style.textAlign = 'right';
-        hitTd.dataset.ruleHit = String(index);
-        tr.appendChild(hitTd);
-        tb.appendChild(tr);
-    });
-    updateRuleHits();
-}
-
-function collectPolicyRules() {
-    const rules = (state.policyRules || []).map(rule => ({
-        name: rule.name || '',
-        enabled: rule.enabled !== false,
-        match: Object.assign({}, rule.match || {}),
-        target: Object.assign({}, rule.target || {})
-    }));
-    $$('#policy-rules-body [data-rule-index]').forEach(el => {
-        const index = Number(el.dataset.ruleIndex);
-        const rule = rules[index];
-        if (!rule) return;
-        const path = el.dataset.ruleField || '';
-        const value = el.type === 'checkbox' ? el.checked : (el.value || '').trim();
-        const [group, key] = path.includes('.') ? path.split('.') : ['', path];
-        if (group === 'match') rule.match[key] = value;
-        else if (group === 'target') rule.target[key] = value;
-        else rule[path] = value;
-    });
-    state.policyRules = rules;
-    return rules;
-}
-
-/* 规则匹配：名称支持正则（非法表达式按字面量包含处理，避免整表报错）。 */
-function ruleMatches(rule, server) {
-    const match = rule.match || {};
-    if (match.name_regex) {
-        let ok = false;
-        try {
-            ok = new RegExp(match.name_regex).test(server.name || '');
-        } catch (err) {
-            ok = String(server.name || '').includes(match.name_regex);
-        }
-        if (!ok) return false;
-    }
-    if (match.az && (server.availability_zone || '') !== match.az) return false;
-    if (match.status && (server.status || '') !== match.status) return false;
-    if (match.flavor && ((server.flavor || {}).name || '') !== match.flavor) return false;
-    if (match.image && (server.image_name || '') !== match.image) return false;
-    const minDisks = Number(match.min_disks || 0);
-    if (minDisks && Number(server.volume_count || 0) < minDisks) return false;
-    return true;
-}
-
-function matchedServersFor(rule) {
-    return (state.sourceServers || []).filter(server => ruleMatches(rule, server));
-}
-
-function updateRuleHits() {
-    const rules = state.policyRules || [];
-    let total = 0;
-    rules.forEach((rule, index) => {
-        const cell = $('#policy-rules-body [data-rule-hit="' + index + '"]');
-        const hits = rule.enabled === false ? 0 : matchedServersFor(rule).length;
-        total += hits;
-        if (cell) cell.textContent = rule.enabled === false ? '已停用' : String(hits);
-    });
-    const hint = $('#policy-rule-hint');
-    if (hint) {
-        hint.textContent = rules.length
-            ? '共 ' + rules.length + ' 条规则，按已加载清单估算命中 ' + total + ' 台（第一条命中的规则生效）'
-            : '';
-    }
-}
-
-/* 把规则落到规划行：AZ/镜像/规格/通道直接改，网络写成提示并在目录里能对上时
-   同步到该 VM 的每个网卡覆盖上。 */
-function applyRulesToPlan(dryRun) {
-    const rules = (state.policyRules || []).filter(rule => rule.enabled !== false);
-    if (!rules.length) { toast('还没有可用的规则', 'error'); return { matched: 0 }; }
-    const catalog = state.targetCatalog || {};
-    const findAz = value => (catalog.availability_zones || []).find(az => az.id === value || az.name === value);
-    const findImage = value => (catalog.images || []).find(img => img.name === value || img.id === value);
-    const findFlavor = value => (catalog.flavors || []).find(f => f.name === value || f.id === value);
-    const findNetwork = value => (catalog.networks || []).find(net => (net.name || '') === value || net.id === value);
-    let matched = 0;
-    const touched = new Set();
-    (state.sourceServers || []).forEach(server => {
-        const rule = rules.find(item => ruleMatches(item, server));
-        if (!rule) return;
-        const row = previewRowForServer(server.server_id);
-        if (!row) return;
-        matched += 1;
-        touched.add(server.server_id);
-        if (dryRun) return;
-        const target = rule.target || {};
-        if (target.az) {
-            const az = findAz(target.az);
-            row.target_az = az ? az.id : target.az;
-        }
-        if (target.image) {
-            const img = findImage(target.image);
-            row.target_image = img ? (img.name || img.id) : target.image;
-        }
-        if (target.flavor) {
-            const flavor = findFlavor(target.flavor);
-            row.target_flavor = flavor ? (flavor.name || flavor.id) : target.flavor;
-        }
-        if (target.channel) row.data_channel = target.channel;
-        if (target.network) {
-            const net = findNetwork(target.network);
-            row.target_network = target.network;
-            if (net) {
-                row._nicOverrides = (row._nicOverrides || []).map(entry =>
-                    Object.assign({}, entry, { target_network: net.id || net.name }));
-            }
-        }
-    });
-    if (!dryRun) {
-        renderPlan({ keepState: true });
-        refreshChecklistUI();
-        toast('规则已应用到 ' + touched.size + ' 台 VM', 'success');
-    } else {
-        toast('规则预览：命中 ' + matched + ' 台（未改动清单）', matched ? 'success' : 'error');
-    }
-    return { matched: matched };
-}
-
 /* 提交前的规模预览：台数、通道分布、峰值并发、要建多少台中转机。 */
 function renderPlanPreview() {
     const box = $('#plan-preview');
@@ -4107,6 +3811,8 @@ function renderJob(job) {
     // 切到别的作业时先丢掉上一份中转机快照：VM 名字可能跨作业重复，
     // 留着旧快照会把盘画到新作业同名的 VM 上。
     if (!state.currentJob || state.currentJob.id !== job.id) state.relayPayload = null;
+    // 勾选按 VM 名存，VM 名跨作业可能重复：换作业要清空，同一作业的轮询重绘要保留。
+    resetVmCheckedForJob(job.id);
     state.currentJob = job;
     $('#job-id-lbl').textContent = job.id;
     const crumb = $('#crumb-job-id');
@@ -4158,22 +3864,38 @@ function renderJob(job) {
         countRow.appendChild(pill);
     });
 
-    // 侧边栏失败告警徽标
-    const failBadge = $('#nav-fail-badge');
-    if (counts.failed > 0) {
-        failBadge.textContent = String(counts.failed);
-        failBadge.classList.add('show');
-    } else {
-        failBadge.classList.remove('show');
-    }
-
     renderVmTable(vms);
     renderVolumeTable(vms);
+}
+
+/* 作业详情每 3 秒轮询重绘一次 VM 表，勾选状态必须存在 state 里而不是只存在
+   DOM 上：只认 DOM 的话，点完「全选」过几秒就被重绘清空（表头还停在已勾选，
+   批量同步/切换又变回不可用）。 */
+function vmCheckedNames() {
+    if (!(state.vmCheckedNames instanceof Set)) state.vmCheckedNames = new Set();
+    return state.vmCheckedNames;
+}
+
+function resetVmCheckedForJob(jobId) {
+    if (state.vmCheckedJobId === jobId) return;
+    state.vmCheckedJobId = jobId;
+    state.vmCheckedNames = new Set();
+}
+
+function setVmChecked(name, checked) {
+    const names = vmCheckedNames();
+    if (checked) names.add(name); else names.delete(name);
+    updateBulkButtons();
 }
 
 function renderVmTable(vms) {
     const tb = $('#vm-rows');
     tb.innerHTML = '';
+    const checked = vmCheckedNames();
+    // 作业里已经不存在的 VM（换了作业、重新提交后改名）不能留在勾选集合里，
+    // 否则"已选 N 台"会一直偏大、批量操作还会带上下线了的名字。
+    const known = new Set((vms || []).map(vm => vm.name));
+    Array.from(checked).forEach(name => { if (!known.has(name)) checked.delete(name); });
     const stateFilter = $('#vm-state-filter').value;
     const search = ($('#vm-search').value || '').trim().toLowerCase();
     const filtered = vms.filter(vm => {
@@ -4184,6 +3906,7 @@ function renderVmTable(vms) {
     });
     if (!filtered.length) {
         tb.innerHTML = '<tr><td colspan="7" class="empty-box">' + (vms.length ? '没有符合筛选条件的 VM' : '暂无 VM 任务') + '</td></tr>';
+        updateBulkButtons();
         return;
     }
     filtered.forEach(vm => {
@@ -4195,7 +3918,8 @@ function renderVmTable(vms) {
         ck.type = 'checkbox';
         ck.className = 'vm-ck';
         ck.dataset.vm = vm.name;
-        ck.addEventListener('change', updateBulkButtons);
+        ck.checked = checked.has(vm.name);
+        ck.addEventListener('change', () => setVmChecked(vm.name, ck.checked));
         ck.addEventListener('click', ev => ev.stopPropagation());
         ckTd.appendChild(ck);
         tr.appendChild(ckTd);
@@ -4321,10 +4045,18 @@ function renderVolumeTable(vms) {
 }
 
 function updateBulkButtons() {
-    const n = $$('#vm-rows .vm-ck:checked').length;
-    $('#vm-sel-count').textContent = '已选 ' + n + ' 台';
-    $('#bulk-sync').disabled = n === 0;
-    $('#bulk-cutover').disabled = n === 0;
+    const names = Array.from(vmCheckedNames());
+    const rows = $$('#vm-rows .vm-ck');
+    $('#vm-sel-count').textContent = '已选 ' + names.length + ' 台';
+    $('#bulk-sync').disabled = names.length === 0;
+    $('#bulk-cutover').disabled = names.length === 0;
+    // 表头复选框跟着勾选状态走：轮询重绘后不能停在"已全选"的假象上。
+    const ckAll = $('#vm-ck-all');
+    if (ckAll) {
+        const shownChecked = rows.filter(ck => ck.checked).length;
+        ckAll.checked = rows.length > 0 && shownChecked === rows.length;
+        ckAll.indeterminate = shownChecked > 0 && shownChecked < rows.length;
+    }
 }
 
 function openVmDrawer(vm) {
@@ -4508,8 +4240,41 @@ function jobVmCounts(job) {
         total: total,
         success: counts.success || 0,
         failed: (counts.failed || 0) + (counts.preflight_failed || 0),
-        cutover: counts.awaiting_cutover || 0
+        cutover: counts.awaiting_cutover || 0,
+        // 中转机 / RBD 直连的失败盘等待人工重试：作业仍在运行、磁盘停着等人点，
+        // 之前没被任何卡片统计，真有卡住的作业反而看不见。
+        retry: counts.awaiting_disk_retry || 0
     };
+}
+
+/* 「需要人工处理」的作业：作业还在运行，且 VM 停在等人决策的停点上
+   （待切换 / 待重试失败盘 / 失败）。卡片计数、点击筛选、顶部告警条共用这一个
+   判定，数字和列表才对得上；历史作业的失败不在这里重复计，那是「失败 / 已取消」
+   卡片的职责。 */
+function jobNeedsAttention(job) {
+    if (job.status !== 'running') return false;
+    const c = jobVmCounts(job);
+    return c.cutover > 0 || c.failed > 0 || c.retry > 0;
+}
+
+/* 单个任务内部的台数明细：告警条逐条列出"这个任务在等什么、几台"。 */
+function attentionParts(c) {
+    const parts = [];
+    if (c.cutover) parts.push(c.cutover + ' 台待切换');
+    if (c.retry) parts.push(c.retry + ' 台待重试失败盘');
+    if (c.failed) parts.push(c.failed + ' 台失败');
+    return parts;
+}
+
+/* 卡片副标题：跨任务累加时统一按**任务数**，和卡片大数字同量纲，
+   否则会出现"卡片 24、列表 20"这种量纲对不上的数字。台数看列表的
+   「VM 台数（成/败/总）」列。 */
+function attentionTaskParts(counts) {
+    const parts = [];
+    if (counts.cutover) parts.push(counts.cutover + ' 个任务待切换');
+    if (counts.retry) parts.push(counts.retry + ' 个任务待重试失败盘');
+    if (counts.failed) parts.push(counts.failed + ' 个任务含失败 VM');
+    return parts;
 }
 
 async function loadJobList() {
@@ -4521,25 +4286,29 @@ async function loadJobList() {
         jobListCache = (json.jobs || []).slice().reverse();
 
         const counts = { running: 0, completed: 0, failed: 0, warn: 0 };
+        const attention = { cutover: 0, retry: 0, failed: 0 };
         let alertHtml = '';
         jobListCache.forEach(job => {
             const c = jobVmCounts(job);
-            const cutover = c.cutover;
-            const failed = c.failed;
             if (job.status === 'running') counts.running++;
             if (job.status === 'completed') counts.completed++;
             if (job.status === 'failed' || job.status === 'cancelled') counts.failed++;
-            if (cutover > 0 || failed > 0) counts.warn++;
-            if (job.status === 'running' && (cutover > 0 || failed > 0)) {
-                alertHtml += '⚠ <span><b>' + escapeHtml(job.id) + '</b>：' +
-                    (cutover ? cutover + ' 台 VM 待切换' : '') +
-                    (cutover && failed ? ' · ' : '') +
-                    (failed ? failed + ' 台失败' : '') +
-                    '，需要人工处理</span> <button class="btn btn-sm" onclick="openJob(\'' + escapeHtml(job.id) + '\')">查看</button>';
-            }
+            if (!jobNeedsAttention(job)) return;
+            counts.warn++;
+            if (c.cutover) attention.cutover++;
+            if (c.retry) attention.retry++;
+            if (c.failed) attention.failed++;
+            alertHtml += '⚠ <span><b>' + escapeHtml(job.id) + '</b>：' +
+                attentionParts(c).join(' · ') +
+                '，需要人工处理</span> <button class="btn btn-sm" onclick="openJob(\'' + escapeHtml(job.id) + '\')">查看</button>';
         });
         $('#stat-running').textContent = counts.running;
         $('#stat-warn').textContent = counts.warn;
+        const warnNote = $('#stat-warn-note');
+        if (warnNote) {
+            const parts = attentionTaskParts(attention);
+            warnNote.textContent = parts.length ? parts.join(' · ') : '暂无';
+        }
         $('#stat-success').textContent = counts.completed;
         $('#stat-failed').textContent = counts.failed;
         const strip = $('#alert-strip');
@@ -4549,16 +4318,6 @@ async function loadJobList() {
         } else {
             strip.classList.add('hidden');
         }
-        const failBadge = $('#nav-fail-badge');
-        const totalFailed = jobListCache.reduce(
-            (sum, job) => sum + jobVmCounts(job).failed, 0);
-        if (totalFailed > 0) {
-            failBadge.textContent = String(totalFailed);
-            failBadge.classList.add('show');
-        } else {
-            failBadge.classList.remove('show');
-        }
-
         renderJobTable();
 
         // 自动恢复查看：优先进行中的任务
@@ -4575,10 +4334,7 @@ function jobMatchesStatFilter(job, filter) {
     if (filter === 'running') return job.status === 'running';
     if (filter === 'completed') return job.status === 'completed';
     if (filter === 'failed') return job.status === 'failed' || job.status === 'cancelled';
-    if (filter === 'warn') {
-        const c = jobVmCounts(job);
-        return job.status === 'running' && (c.cutover > 0 || c.failed > 0);
-    }
+    if (filter === 'warn') return jobNeedsAttention(job);
     return true;
 }
 
@@ -4620,8 +4376,21 @@ function renderJobTable() {
         stTd.appendChild(jobStatusBadge(job.status));
         tr.appendChild(stTd);
         tr.appendChild(text('td', 'mono', done + ' / ' + failed + ' / ' + counts.total));
-        tr.appendChild(text('td', cutover ? '' : 'sec-note', cutover ? String(cutover) : '—'));
-        if (cutover) tr.lastChild.style.cssText = 'color:var(--warn);font-weight:600';
+        // 整体计数统一按任务数：这一列只标"这个任务在等什么"（没有失败一说，
+        // 那已经体现在状态列与 VM 台数列），台数明细放 title。
+        const waiting = [];
+        if (cutover) waiting.push('待切换');
+        if (counts.retry) waiting.push('待重试失败盘');
+        const pendingTd = text('td', waiting.length ? '' : 'sec-note',
+            waiting.length ? waiting.join(' · ') : '—');
+        if (waiting.length) {
+            pendingTd.style.cssText = 'color:var(--warn);font-weight:600';
+            const detail = [];
+            if (cutover) detail.push(cutover + ' 台待切换');
+            if (counts.retry) detail.push(counts.retry + ' 台待重试失败盘');
+            pendingTd.title = detail.join(' · ') + '，需要人工处理';
+        }
+        tr.appendChild(pendingTd);
         tr.appendChild(text('td', '', formatTime(job.created_at)));
         const opTd = text('td');
         const ops = document.createElement('div');
@@ -4913,7 +4682,7 @@ async function requestSync(vmName, button) {
 }
 
 function bulkCutover() {
-    const names = $$('#vm-rows .vm-ck:checked').map(ck => ck.dataset.vm);
+    const names = Array.from(vmCheckedNames());
     if (!names.length) return;
     const vms = (state.currentJob && state.currentJob.vms) || [];
     const keepOff = names.filter(name => {
@@ -4945,7 +4714,7 @@ function bulkCutover() {
 }
 
 function bulkSync() {
-    const names = $$('#vm-rows .vm-ck:checked').map(ck => ck.dataset.vm);
+    const names = Array.from(vmCheckedNames());
     if (!names.length) return;
     names.forEach(name => {
         fetch('/api/jobs/' + state.jobId + '/vms/' + encodeURIComponent(name) + '/sync', { method: 'POST' })
@@ -6332,8 +6101,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // 向导步骤
     $('#wiz-prev').addEventListener('click', () => wizGo(state.wizStep - 1));
     $('#wiz-next').addEventListener('click', wizNext);
-    // 迁移策略模板：进页面就拉一次，套用时不再等网络。
-    loadPolicies();
 
     // 步骤②
     $('#profile-select').addEventListener('change', async event => {
@@ -6394,33 +6161,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     $('#vm-sel-visible').addEventListener('click', () => bulkToggleSourceServers(true));
     $('#vm-sel-clear').addEventListener('click', clearSourceSelection);
-    if ($('#policy-apply')) $('#policy-apply').addEventListener('click', () => {
-        const policy = policyById(currentPolicyId());
-        if (!policy) { toast('先在下拉里选择策略模板', 'error'); return; }
-        applyPolicy(policy);
-    });
-    if ($('#policy-save')) $('#policy-save').addEventListener('click', saveCurrentPolicy);
-    if ($('#policy-delete')) $('#policy-delete').addEventListener('click', deleteSelectedPolicy);
-    if ($('#policy-rule-add')) $('#policy-rule-add').addEventListener('click', () => {
-        collectPolicyRules();
-        state.policyRules.push(newPolicyRule());
-        renderPolicyRules();
-    });
-    if ($('#policy-rule-remove')) $('#policy-rule-remove').addEventListener('click', () => {
-        collectPolicyRules();
-        if (!state.policyRules.length) { toast('没有规则可删', 'error'); return; }
-        state.policyRules.pop();
-        renderPolicyRules();
-    });
-    if ($('#policy-rule-preview')) $('#policy-rule-preview').addEventListener('click', () => {
-        collectPolicyRules();
-        updateRuleHits();
-        applyRulesToPlan(true);
-    });
-    if ($('#policy-rule-apply')) $('#policy-rule-apply').addEventListener('click', () => {
-        collectPolicyRules();
-        applyRulesToPlan(false);
-    });
     $('#parse-excel').addEventListener('click', parseExcel);
     $('#wiz-ck-all').addEventListener('change', event => bulkToggleSourceServers(event.target.checked));
     $('#global-mode').addEventListener('change', () => {
@@ -6486,7 +6226,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (state.currentJob) renderVmTable(state.currentJob.vms || []);
     }, 150));
     $('#vm-ck-all').addEventListener('change', event => {
-        $$('#vm-rows .vm-ck').forEach(ck => { ck.checked = event.target.checked; });
+        const on = event.target.checked;
+        const checked = vmCheckedNames();
+        $$('#vm-rows .vm-ck').forEach(ck => {
+            ck.checked = on;
+            if (on) checked.add(ck.dataset.vm); else checked.delete(ck.dataset.vm);
+        });
         updateBulkButtons();
     });
     $('#bulk-sync').addEventListener('click', bulkSync);

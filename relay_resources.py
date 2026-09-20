@@ -7,6 +7,7 @@ RBD 通道与 relay ephemeral 通道完全不受影响。
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -81,13 +82,37 @@ class RelayResourceLayer:
         self.scheduler: RelayScheduler | None = None
         self.reconciler: NodeReconciler | None = None
         self.error = ""
+        #: 装配锁：ensure() 会被作业 worker 与巡检线程并发首次调用，没有它
+        #: 会各自建出一套 credentials/scheduler/node_manager。
+        self._ensure_lock = threading.RLock()
+        #: 每个池一把准备锁：两个作业同时首次提交同一个池时，都会看到
+        #: "一台机器都没有"，然后各自建满 min_nodes，直接超建占额度。
+        self._pool_locks: dict[tuple[str, str, str], threading.Lock] = {}
+        self._pool_locks_guard = threading.Lock()
 
     @property
     def ready(self) -> bool:
         return self.scheduler is not None and self.node_manager is not None
 
+    def _pool_lock(self, tenant_key: str, role: str, az: str) -> threading.Lock:
+        key = (str(tenant_key), str(role), str(az))
+        with self._pool_locks_guard:
+            lock = self._pool_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._pool_locks[key] = lock
+            return lock
+
     def ensure(self) -> bool:
-        """按需构建依赖主密钥的部分；返回 False 时 error 里是原因。"""
+        """按需构建依赖主密钥的部分；返回 False 时 error 里是原因。
+
+        必须在锁内二次判断 ready：并发首次调用各自装配一套，会让调度器/
+        节点管理器出现两份互相不知道对方状态的对象（槽位重复发放、删机漏记）。
+        """
+        with self._ensure_lock:
+            return self._ensure_locked()
+
+    def _ensure_locked(self) -> bool:
         if self.ready:
             return True
         try:
@@ -189,38 +214,42 @@ class RelayResourceLayer:
         self.credentials.save(tenant_key, auth)
         self.credentials.flush()
 
-        profile = self.profiles.get(tenant_key, role, az)
-        created_profile = False
-        if profile is None:
-            payload = dict(profile_defaults)
-            payload.update({"tenant_key": tenant_key, "role": role, "az": az})
-            profile = self.profiles.upsert_profile(payload)
-            self.profiles.save()
-            created_profile = True
+        # "看现有几台 → 补建到 min_nodes" 必须按池串行：两个作业同时首次提交
+        # 同一个池时会都看到 0 台，然后各自建满，直接把额度超建一倍。建机本身
+        # 是云调用（慢），所以用池级锁而不是全局锁，别拖住别的池。
+        with self._pool_lock(tenant_key, role, az):
+            profile = self.profiles.get(tenant_key, role, az)
+            created_profile = False
+            if profile is None:
+                payload = dict(profile_defaults)
+                payload.update({"tenant_key": tenant_key, "role": role, "az": az})
+                profile = self.profiles.upsert_profile(payload)
+                self.profiles.save()
+                created_profile = True
 
-        if not str(getattr(profile, "system_volume_type", "") or "").strip():
-            raise ValueError(
-                f"常驻中转机池未配置系统盘类型（role={role} az={az}）："
-                "中转机走云硬盘启动，必须先选好云盘类型。"
-                "请在「中转机资源 / 环境配置」页更新该池的系统盘类型后重试。"
-            )
-
-        live = [
-            record
-            for record in self.inventory.nodes_in_pool(tenant_key, role, az)
-            if record.state in {"ready", "busy", "provisioning"}
-        ]
-        created_nodes: list[str] = []
-        for _ in range(max(int(min_nodes) - len(live), 0)):
-            created_nodes.append(
-                self._create_ready_node(
-                    tenant_key=tenant_key,
-                    role=role,
-                    az=az,
-                    ready_timeout=ready_timeout,
-                    attempts=attempts,
+            if not str(getattr(profile, "system_volume_type", "") or "").strip():
+                raise ValueError(
+                    f"常驻中转机池未配置系统盘类型（role={role} az={az}）："
+                    "中转机走云硬盘启动，必须先选好云盘类型。"
+                    "请在「中转机资源 / 环境配置」页更新该池的系统盘类型后重试。"
                 )
-            )
+
+            live = [
+                record
+                for record in self.inventory.nodes_in_pool(tenant_key, role, az)
+                if record.state in {"ready", "busy", "provisioning"}
+            ]
+            created_nodes: list[str] = []
+            for _ in range(max(int(min_nodes) - len(live), 0)):
+                created_nodes.append(
+                    self._create_ready_node(
+                        tenant_key=tenant_key,
+                        role=role,
+                        az=az,
+                        ready_timeout=ready_timeout,
+                        attempts=attempts,
+                    )
+                )
 
         logging.info(
             "[MIGRATION] 常驻池就绪 tenant=%s role=%s az=%s 新建池参数=%s 新建节点=%s",

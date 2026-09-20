@@ -249,6 +249,8 @@ class SourceVmNetworksRouteTest(unittest.TestCase):
 
     def setUp(self):
         self.client = app_module.app.test_client()
+        # 路由带源 VM 网卡缓存：用例之间必须互不影响。
+        app_module._source_net_cache().clear()
 
     def _post(self, payload):
         fake = mock.MagicMock()

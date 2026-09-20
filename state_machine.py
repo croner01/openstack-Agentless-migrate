@@ -377,15 +377,26 @@ class MigrationJob:
             not in (VmStatus.SUCCESS, VmStatus.PREFLIGHT_FAILED, VmStatus.CANCELLED)
         ]
 
+    #: 结算作业状态时算失败的 VM 状态：预检失败同样意味着这台 VM 没迁过去。
+    FAILED_VM_STATUSES = (VmStatus.FAILED, VmStatus.PREFLIGHT_FAILED)
+
     def refresh_status(self) -> str:
+        """所有 VM 落终态后结算作业状态。
+
+        只有"全部 VM 成功"才是 ``completed``；任何一台失败（含预检失败）都判
+        ``failed``——旧实现只看"是否都落了终态"，于是"一台 VM 也没迁过去"的任务
+        也显示成已完成，按「已完成」筛出来的清单里混着失败任务。取消优先于失败
+        （用户主动取消的任务不该因为别的 VM 报错而变失败）。
+        """
         if self.vms and all(
             vm.status in self.TERMINAL_VM_STATUSES for vm in self.vms
         ):
-            self.status = (
-                JobStatus.CANCELLED
-                if any(vm.status == VmStatus.CANCELLED for vm in self.vms)
-                else JobStatus.COMPLETED
-            )
+            if any(vm.status == VmStatus.CANCELLED for vm in self.vms):
+                self.status = JobStatus.CANCELLED
+            elif any(vm.status in self.FAILED_VM_STATUSES for vm in self.vms):
+                self.status = JobStatus.FAILED
+            else:
+                self.status = JobStatus.COMPLETED
         return self.status.value
 
     def to_dict(self) -> dict[str, Any]:

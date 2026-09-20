@@ -87,6 +87,15 @@ class JobManager:
     def __init__(self, state_file: str | None = None):
         self._jobs: dict[str, MigrationJob] = {}
         self._workers: dict[str, threading.Thread] = {}
+        #: 源 VM 的"占用者"：``VM 键 -> 正在迁移它的作业 id``。只登记
+        #: ``_reserving_jobs`` 里、且当前 ``RUNNING`` 的作业——进程重启后没有
+        #: 任何作业在跑，映射自然清空；被中断（interrupted）的作业已不占用源机，
+        #: 重新提交/续跑由用户决定。有了它，两台作业并发迁移同一个 VM 会在
+        #: 提交/续跑阶段被直接拒绝，而不是等到源端关机、目标端建了两台机器才暴露。
+        self._vm_owners: dict[str, str] = {}
+        #: 真正登记过 VM 占用的作业：只有走提交/续跑（``reserve_vms=True`` 或
+        #: ``resume()``）的作业才在表里，普通 ``create_job`` 不改变既有语义。
+        self._reserving_jobs: set[str] = set()
         self._lock = threading.Lock()
         self._state_file = state_file or os.path.join(UPLOAD_FOLDER, "jobs_state.json")
         self._last_save = 0.0
@@ -115,12 +124,44 @@ class JobManager:
                     logging.warning("[MIGRATION] 忽略损坏的任务记录: %s", exc)
                     continue
                 changed = self._mark_interrupted(restored) or changed
+                changed = self._settle_legacy_completion(restored) or changed
                 changed = self._settle_stale_volumes(restored) or changed
                 self._jobs[restored.id] = restored
         # 重启收敛必须落盘：否则内存里已判 FAILED/COMPLETED，磁盘仍是 RUNNING，
         # 下一次重启又要重跑一遍收敛，且外部读状态文件会看到不一致的旧值。
         if changed:
             self._save()
+        # 收敛后可能仍有 RUNNING 的作业（例如空任务被判 COMPLETED，或有 VM 没
+        # 落终态），按最终状态重建 VM 占用表，避免延续上一进程的陈旧登记。
+        self._rebuild_vm_owners()
+
+    @staticmethod
+    def _settle_legacy_completion(job: MigrationJob) -> bool:
+        """纠正老状态文件里"有 VM 失败却写着 completed"的历史作业。
+
+        旧口径只看"所有 VM 是否都落终态"，于是"一台也没迁过去"的任务也记成
+        已完成；新口径要求全部成功才是 completed。这里只在加载时重算**已完成**
+        的作业：running 交给 ``_mark_interrupted``，用户取消的作业不动。
+        返回是否发生改动，供调用方决定要不要落盘。
+        """
+        if job.status != JobStatus.COMPLETED or job.cancelled:
+            return False
+        if not job.vms or any(
+            vm.status not in MigrationJob.TERMINAL_VM_STATUSES for vm in job.vms
+        ):
+            return False
+        job.refresh_status()
+        if job.status == JobStatus.COMPLETED:
+            return False
+        if job.status == JobStatus.FAILED and not job.error:
+            failed = sum(
+                1 for vm in job.vms if vm.status in MigrationJob.FAILED_VM_STATUSES
+            )
+            job.error = (
+                f"{failed} 台 VM 迁移失败（共 {len(job.vms)} 台）；"
+                "历史任务已按新口径重算为失败，可在详情里核对失败原因"
+            )
+        return True
 
     @staticmethod
     def _settle_stale_volumes(job: MigrationJob) -> bool:
@@ -147,6 +188,56 @@ class JobManager:
             return
         volume.cleanup_status = status
         self._save()
+
+    @staticmethod
+    def _vm_key(vm: VmTask) -> str:
+        """VM 在"谁在迁移它"这张表里的键。
+
+        按源机名字归一化（去首尾空白）；名字拿不到时返回空串，表示这台 VM
+        无法被可靠识别，调用方跳过登记/冲突检查，避免把不同的匿名 VM 判成冲突。
+        """
+        return str(getattr(vm, "name", "") or "").strip()
+
+    def _rebuild_vm_owners(self) -> None:
+        """按当前作业状态重建 VM 占用表（内部加锁）。"""
+        with self._lock:
+            self._rebuild_vm_owners_locked()
+
+    def _rebuild_vm_owners_locked(self) -> None:
+        """重建 VM 占用表；调用方必须已持有 ``self._lock``。"""
+        owners: dict[str, str] = {}
+        for job in self._jobs.values():
+            if job.status != JobStatus.RUNNING or job.id not in self._reserving_jobs:
+                continue
+            for vm in job.vms:
+                key = self._vm_key(vm)
+                if key:
+                    owners[key] = job.id
+        self._vm_owners = owners
+
+    def _vm_conflicts_locked(
+        self, vms: list[VmTask], ignore_job_id: str | None = None
+    ) -> list[tuple[str, str]]:
+        """返回 ``(VM 名, 占用它的作业 id)`` 冲突列表；调用方须持有 ``self._lock``。"""
+        conflicts: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for vm in vms:
+            key = self._vm_key(vm)
+            if not key or key in seen:
+                continue
+            owner = self._vm_owners.get(key)
+            if owner and owner != ignore_job_id:
+                seen.add(key)
+                conflicts.append((key, owner))
+        return conflicts
+
+    @staticmethod
+    def _vm_conflict_error(conflicts: list[tuple[str, str]]) -> ValueError:
+        detail = "、".join(f"{name}（作业 {owner}）" for name, owner in conflicts)
+        return ValueError(
+            f"这些 VM 已经在迁移中：{detail}。同一台源机不能同时被两个作业迁移，"
+            "请等待对应作业结束或先取消它"
+        )
 
     @staticmethod
     def _mark_interrupted(job: MigrationJob) -> bool:
@@ -269,6 +360,12 @@ class JobManager:
                 # 一台都没跑过的作业（例如提交后线程没起来）重跑等于重新起一套，
                 # 让用户走「调整参数重新提交」更清楚。
                 raise ValueError("这个作业没有跑过的 VM 可以重跑，请用「调整参数重新提交」")
+            # 续跑把作业重新推回 RUNNING，等于再次占用这些源机：如果别的作业
+            # 已经抢先把同一台 VM 跑起来了，这里必须拒绝，否则两台作业会同时
+            # 对同一块源卷打快照/关机。
+            conflicts = self._vm_conflicts_locked(candidates, ignore_job_id=job_id)
+            if conflicts:
+                raise self._vm_conflict_error(conflicts)
             for vm in candidates:
                 vm.status = VmStatus.QUEUED
                 vm.set_phase("queued")
@@ -282,6 +379,8 @@ class JobManager:
             job.resume_count = int(job.resume_count or 0) + 1
             job.status = JobStatus.RUNNING
             job.error = None
+            self._reserving_jobs.add(job_id)
+            self._rebuild_vm_owners_locked()
         self._save()
         logging.warning(
             "[MIGRATION] 作业 %s 续跑/重跑（第 %s 次）：重新执行 %s 台 VM（%s），"
@@ -357,7 +456,14 @@ class JobManager:
         self,
         rows: list[MigrationRow],
         job_id: str | None = None,
+        reserve_vms: bool = False,
     ) -> MigrationJob:
+        """注册一个新作业。
+
+        ``reserve_vms=True`` 时按源机名字做互斥：任何一台 VM 已经被别的
+        ``RUNNING`` 作业占用就抛 ``ValueError``（消息可直接回给用户），调用方
+        据此拒绝重复提交。默认关闭是为了兼容只关心作业对象本身的调用方。
+        """
         job_id = job_id or uuid.uuid4().hex[:12]
         vms = [
             VmTask(
@@ -373,7 +479,14 @@ class JobManager:
         ]
         job = MigrationJob(id=job_id, vms=vms)
         with self._lock:
+            if reserve_vms:
+                conflicts = self._vm_conflicts_locked(vms)
+                if conflicts:
+                    raise self._vm_conflict_error(conflicts)
             self._jobs[job.id] = job
+            if reserve_vms:
+                self._reserving_jobs.add(job.id)
+            self._rebuild_vm_owners_locked()
         self._save()
         return job
 
@@ -407,6 +520,9 @@ class JobManager:
                 job.status = JobStatus.CANCELLED
                 job.error = job.error or "任务被用户取消，部分 VM 未执行"
         self._save()
+        # 还有活线程时作业仍是 RUNNING，继续占着这些 VM（正在收尾）；线程没了
+        # 就随 status 一起释放，让用户可以重新提交同一个 VM。
+        self._rebuild_vm_owners()
         logging.info("[MIGRATION] 任务 %s 已标记取消", job_id)
         return True
 
@@ -539,6 +655,8 @@ class JobManager:
             if job_id in self._workers and self._workers[job_id].is_alive():
                 return "任务线程仍在收尾，请稍后重试"
             self._jobs.pop(job_id, None)
+            self._reserving_jobs.discard(job_id)
+        self._rebuild_vm_owners()
         self._save()
         upload_root = os.path.dirname(self._state_file) or UPLOAD_FOLDER
         job_dir = os.path.join(upload_root, job_id)
@@ -907,6 +1025,9 @@ class JobManager:
     def unregister_worker(self, job_id: str) -> None:
         with self._lock:
             self._workers.pop(job_id, None)
+        # 线程退出即"不再有东西在动这些 VM"。若 execute() 因异常提前返回、状态
+        # 没收敛到终态，这里也要把占用释放掉，否则那些 VM 会被永久锁死。
+        self._rebuild_vm_owners()
 
     def is_worker_alive(self, job_id: str) -> bool:
         """作业是否还有活跃的执行线程。
@@ -929,9 +1050,17 @@ class JobManager:
     def has_active_workers(self) -> bool:
         return bool(self.active_worker_threads())
 
-    def list_jobs(self, limit: int = 20) -> list[MigrationJob]:
+    def list_jobs(self, limit: int | None = None) -> list[MigrationJob]:
+        """按创建顺序返回作业，默认**全部**。
+
+        ``limit`` 只留给确实只要最近几条的调用方。旧默认值 20 让作业总览的
+        "共 N 个作业"永远卡在 20，更早的作业连同它们的失败台数一起从页面消失。
+        """
         with self._lock:
-            return list(self._jobs.values())[-limit:]
+            jobs = list(self._jobs.values())
+        if limit is None or limit <= 0:
+            return jobs
+        return jobs[-limit:]
 
     def execute(
         self,
@@ -1009,8 +1138,20 @@ class JobManager:
                     "「继续未完成的盘」续跑，或按原参数重新提交剩余 VM"
                 )
                 logging.warning("[MIGRATION] Job %s 已按停机信号停止", job.id)
+            self._rebuild_vm_owners()
             self._save()
             return
-        job.status = JobStatus.COMPLETED
         job.refresh_status()
+        if job.status == JobStatus.FAILED and not job.error:
+            # 状态判失败得给出理由：整体停在哪一步、几台 VM 没过去。
+            failed = sum(
+                1 for vm in job.vms if vm.status in MigrationJob.FAILED_VM_STATUSES
+            )
+            job.error = (
+                f"{failed} 台 VM 迁移失败（共 {len(job.vms)} 台）；请在详情里核对"
+                "失败原因后重跑这些 VM，或按原参数重新提交"
+            )
+        elif job.status == JobStatus.RUNNING:
+            job.status = JobStatus.COMPLETED
+        self._rebuild_vm_owners()
         self._save()

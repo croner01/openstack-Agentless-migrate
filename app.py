@@ -39,7 +39,6 @@ from graceful_shutdown import ShutdownCoordinator
 from job_manager import JobManager
 from json_store import atomic_write_json
 from migration_manager import MigrationManager
-from migration_policies import MigrationPolicyStore
 from migration_planner import override_key, vm_channel
 from openstack_utils import OpenStackUtils
 from relay_admin_api import create_admin_blueprint
@@ -63,8 +62,9 @@ from relay_runtime import (
     sweep_all_runtimes,
 )
 from relay_secret import load_or_create_secret
+from source_net_cache import SourceNetworkCache, source_fingerprint
 from state_machine import JobStatus, MigrationJob, VolumeStatus, VmStatus
-from openstack_utils import DIAG_VERSION
+from openstack_utils import DIAG_VERSION, pair_vm_and_server_ids
 
 
 app = Flask(__name__)
@@ -204,22 +204,26 @@ app.register_blueprint(create_admin_blueprint(layer=RELAY_RESOURCES))
 # 环境档案：与中转机共用主密钥，缺省自动生成并落盘，不新增必填环境变量。
 ENV_PROFILE_PATH = os.path.join(UPLOAD_FOLDER, "environment-profiles.json")
 
-# 迁移策略模板（参数快照 + 规则映射）：不存凭据，明文 JSON 即可。
-MIGRATION_POLICY_PATH = os.path.join(UPLOAD_FOLDER, "migration-policies.json")
-
 #: 「一次拉全量清单」的上限：再大就退回 marker 分页，避免单请求把内存吃满。
 SOURCE_VM_ALL_LIMIT = env_int("MIGRATION_SOURCE_VM_ALL_LIMIT", 2000, minimum=1)
 
+#: 源 VM 网卡/卷摘要缓存：清单/全选/提交前刷新会重复要同一批 VM，后端每次都要
+#: 拉整项目端口与卷。TTL 设 0 可关掉（排障时用）。
+SOURCE_NET_CACHE_TTL = env_float("MIGRATION_SOURCE_NET_CACHE_TTL", 60.0, minimum=0.0)
+SOURCE_NET_CACHE_MAX = env_int("MIGRATION_SOURCE_NET_CACHE_MAX", 5000, minimum=1)
+_SOURCE_NET_CACHE = SourceNetworkCache(SOURCE_NET_CACHE_TTL, SOURCE_NET_CACHE_MAX)
 
-def _migration_policy_store() -> MigrationPolicyStore:
-    return MigrationPolicyStore.load(MIGRATION_POLICY_PATH)
+
+def _source_net_cache() -> SourceNetworkCache:
+    return _SOURCE_NET_CACHE
 
 
 def busy_source_vm_names() -> set[str]:
     """仍在运行/等待中的作业已经占用的源 VM 名，用于清单里提示"已在迁移中"。"""
     names: set[str] = set()
     try:
-        jobs = job_manager.list_jobs(limit=100)
+        # 全量：漏掉任何一个作业，它占用的源 VM 就会被标成"空闲"，允许再次提交。
+        jobs = job_manager.list_jobs()
     except Exception:  # noqa: BLE001 - 只是提示信息，读不到就不标
         return names
     for job in jobs:
@@ -1784,7 +1788,16 @@ def api_migrate():
             shutil.rmtree(job_dir, ignore_errors=True)
             return jsonify({"ok": False, "error": str(exc)}), 400
 
-        job = job_manager.create_job(rows, job_id=job_id)
+        try:
+            # 服务端按源机名字互斥：同一台 VM 已在别的运行中作业里时直接拒绝，
+            # 否则两个作业会同时关同一台源机、往目标端各建一套资源。
+            job = job_manager.create_job(rows, job_id=job_id, reserve_vms=True)
+        except ValueError as exc:
+            # 作业还没注册成功，把刚建的空目录一并清掉。
+            if job_dir:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            logging.warning("[MIGRATION] 提交被 VM 占用互斥拦下: %s", exc)
+            return jsonify({"ok": False, "error": str(exc)}), 409
         # 表单自带的提交参数快照：作业详情页后续可用它「调整参数重新提交」。
         _save_submit_params(job_id, request.form.get("submit_snapshot"))
         _launch_job_worker(
@@ -2040,8 +2053,15 @@ def api_job(job_id: str):
 
 @app.get("/api/jobs")
 def api_jobs():
-    """作业列表默认返回摘要；``?full=1`` 保留旧的完整展开行为。"""
-    jobs = job_manager.list_jobs()
+    """作业列表：默认返回**全部**作业的摘要。
+
+    ``?full=1`` 保留完整展开行为；``?limit=N`` 只要最近 N 条（N<=0 或非数字
+    视为全量）。旧实现固定取最近 20 条，页面却写"全部迁移作业"，历史作业连
+    失败台数一起被静默吞掉。
+    """
+    raw_limit = (request.args.get("limit") or "").strip()
+    limit = int(raw_limit) if raw_limit.isdigit() else None
+    jobs = job_manager.list_jobs(limit=limit)
     if (request.args.get("full") or "").strip() in {"1", "true", "yes"}:
         return jsonify({"ok": True, "jobs": [_serialize_job(job) for job in jobs]})
     return jsonify({"ok": True, "jobs": [_serialize_job_summary(job) for job in jobs]})
@@ -2936,46 +2956,6 @@ def api_source_vms():
         return jsonify({"ok": False, "error": str(exc)}), 400
 
 
-@app.get("/api/policies")
-def api_policies_list():
-    """迁移策略模板列表（参数快照 + 规则映射，不含任何凭据）。"""
-    try:
-        return jsonify(
-            {"ok": True, "policies": _migration_policy_store().list_public()}
-        )
-    except Exception as exc:  # noqa: BLE001 - 读失败不该 500 暴露堆栈
-        logging.exception("[MIGRATION] 迁移策略列表失败")
-        return jsonify({"ok": False, "error": str(exc)}), 400
-
-
-@app.post("/api/policies")
-def api_policies_save():
-    payload = request.get_json(silent=True) or {}
-    try:
-        store = _migration_policy_store()
-        policy = store.save(payload)
-        store.flush()
-        return jsonify({"ok": True, "policy": MigrationPolicyStore._public(policy)})
-    except ValueError as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 400
-    except Exception as exc:  # noqa: BLE001
-        logging.exception("[MIGRATION] 迁移策略保存失败")
-        return jsonify({"ok": False, "error": str(exc)}), 400
-
-
-@app.delete("/api/policies/<policy_id>")
-def api_policies_delete(policy_id: str):
-    try:
-        store = _migration_policy_store()
-        if not store.delete(policy_id):
-            return jsonify({"ok": False, "error": "策略不存在"}), 404
-        store.flush()
-        return jsonify({"ok": True})
-    except Exception as exc:  # noqa: BLE001
-        logging.exception("[MIGRATION] 迁移策略删除失败")
-        return jsonify({"ok": False, "error": str(exc)}), 400
-
-
 @app.post("/api/source-vm-networks")
 def api_source_vm_networks():
     """Return source fixed IP / subnet info per VM for the checklist preview."""
@@ -2990,22 +2970,44 @@ def api_source_vm_networks():
             raise ValueError("缺少 vm_names")
         if not isinstance(server_ids, list):
             raise ValueError("server_ids 必须是数组")
-        source_os = OpenStackUtils(auth_args)
-        # 逐台查询会放大成 O(N × (端口 + 卷)) 次串行请求，清单一大就超时；
-        # 交给 OpenStackUtils 做批量拉取 + 分组，请求次数与 VM 台数无关。
-        result = source_os.collect_vm_network_briefs(
+        # 配对规则与 OpenStackUtils 内部一致（长度不齐时视为没有 id），否则缓存
+        # 键（按 id 存、按名字查）会错位命中。
+        pairs = pair_vm_and_server_ids(
             [str(name) for name in vm_names],
             [str(item) for item in server_ids],
         )
-        try:
-            source_volume_types = source_os.list_volume_types()
-        except Exception:  # noqa: BLE001 - 卷类型拿不到不影响网络映射
-            logging.exception("[MIGRATION] 查询源端卷类型失败")
-            source_volume_types = []
+        cache = _source_net_cache()
+        fingerprint = source_fingerprint(auth_args)
+        result, misses = cache.lookup(fingerprint, pairs)
+        source_volume_types = cache.lookup_volume_types(fingerprint)
+        # 命中的部分不再回源；没命中的（含上一次失败留下的）才去取数。TTL 为 0
+        # 时 lookup 永远全 miss，等价于关掉缓存。
+        if misses or source_volume_types is None:
+            source_os = OpenStackUtils(auth_args)
+            if misses:
+                # 逐台查询会放大成 O(N × (端口 + 卷)) 次串行请求，清单一大就超时；
+                # 交给 OpenStackUtils 做批量拉取 + 分组，请求次数与 VM 台数无关。
+                fetched = source_os.collect_vm_network_briefs(
+                    [name for name, _sid in misses],
+                    [sid for _name, sid in misses],
+                )
+                # 只留成功项，失败项下次仍回源重查（行内「重试」才有意义）。
+                cache.store(fingerprint, fetched)
+                result.update(fetched)
+            if source_volume_types is None:
+                try:
+                    source_volume_types = source_os.list_volume_types()
+                except Exception:  # noqa: BLE001 - 卷类型拿不到不影响网络映射
+                    logging.exception("[MIGRATION] 查询源端卷类型失败")
+                    source_volume_types = []
+                else:
+                    cache.store_volume_types(fingerprint, source_volume_types)
+        # 保持请求顺序输出，并且不把这一批之外的缓存命中混进来。
+        ordered = {name: result[name] for name, _sid in pairs if name in result}
         return jsonify(
             {
                 "ok": True,
-                "servers": result,
+                "servers": ordered,
                 "volume_types": source_volume_types,
             }
         )

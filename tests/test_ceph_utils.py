@@ -1117,6 +1117,75 @@ class IncrementalCopyTest(unittest.TestCase):
         self.assertNotIn("rename", self._commands(runner))
 
 
+    def test_finalize_treats_parse_error_as_volume_failure(self):
+        """rbd 输出解析失败要降级成本卷失败，不能把整台 VM 判死。"""
+        runner = self._runner({"size": 10, "order": 20}, missing_stage=False)
+        session = IncrementalSession(
+            job_id="j1",
+            source_rbd_name="volume-src-1",
+            target_rbd_name="volume-dst-1",
+            stage_name="volume-dst-1-mig-stage",
+            layout=parse_layout({"size": 10, "order": 20}),
+            size=10,
+            last_snapshot="mig-j1-0",
+        )
+        original_info = self.utils._info
+        self.utils._info = mock.Mock(side_effect=KeyError("size"))
+        try:
+            self.assertFalse(self.utils.finalize_incremental_volume(session))
+        finally:
+            self.utils._info = original_info
+
+    def test_swap_refuses_unparseable_target_snapshot_list(self):
+        """目标卷快照列表解析不出来时拒绝换入，而不是抛裸 JSONDecodeError。"""
+        calls: list[str] = []
+
+        def fake_run(command, **kwargs):
+            text = " ".join(command) if isinstance(command, list) else str(command)
+            calls.append(text)
+            if " status " in text:
+                return json.dumps({"watchers": []})
+            if " snap ls " in text:
+                return "not json at all"
+            return ""
+
+        self.utils._run = fake_run
+
+        self.assertFalse(
+            self.utils._swap_stage_into_place(
+                "volume-dst-1", "volume-dst-1-mig-stage"
+            )
+        )
+        self.assertFalse(any("rename" in call for call in calls))
+
+    def test_swap_tolerates_unparseable_stage_snapshot_list(self):
+        """暂存卷快照列表解析失败只跳过清理，换入本身要继续走完。"""
+        calls: list[str] = []
+
+        def fake_run(command, **kwargs):
+            text = " ".join(command) if isinstance(command, list) else str(command)
+            calls.append(text)
+            if " status " in text:
+                return json.dumps({"watchers": []})
+            if " snap ls " in text:
+                if "volume-dst-1-mig-stage" in text:
+                    return "{not json"
+                return "[]"
+            return ""
+
+        self.utils._run = fake_run
+
+        self.assertTrue(
+            self.utils._swap_stage_into_place(
+                "volume-dst-1", "volume-dst-1-mig-stage"
+            )
+        )
+        self.assertTrue(
+            any("rename" in call for call in calls),
+            calls,
+        )
+
+
 class RbdCommandTimeoutTest(unittest.TestCase):
     """rbd 控制命令必须带兜底超时：mon 不可达时客户端无限重连，线程会永久占着拷贝名额。"""
 

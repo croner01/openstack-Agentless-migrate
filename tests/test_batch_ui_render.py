@@ -1,4 +1,4 @@
-"""批量迁移 UI：清单筛选、策略模板/规则映射、计划预览、排队与报表入口。"""
+"""批量迁移 UI：清单筛选、计划预览、排队与报表入口。"""
 import unittest
 
 import app as app_module
@@ -59,32 +59,77 @@ class SourceVmFilterRenderTest(unittest.TestCase):
         self.assertIn("function reportExcelErrors(errors)", html)
 
 
-class MigrationPolicyRenderTest(unittest.TestCase):
+class BulkSelectScopeRenderTest(unittest.TestCase):
+    """「全选」必须覆盖整个源项目、范围显式，且勾选不能被轮询重绘清空。"""
+
     def setUp(self):
         self.client = app_module.app.test_client()
 
     def _html(self) -> str:
         return self.client.get("/").get_data(as_text=True)
 
-    def test_policy_card_and_rule_editor_exist(self):
+    def test_select_all_completes_partially_loaded_list(self):
         html = self._html()
 
-        self.assertIn('id="policy-select"', html)
-        self.assertIn('id="policy-apply"', html)
-        self.assertIn('id="policy-save"', html)
-        self.assertIn('id="policy-delete"', html)
-        self.assertIn('id="policy-rules-body"', html)
-        self.assertIn('id="policy-rule-add"', html)
-        self.assertIn('id="policy-rule-preview"', html)
-        self.assertIn('id="policy-rule-apply"', html)
+        # 只加载了一页时点「全选」，应先把剩余清单补拉完再勾选。
+        self.assertIn("function sourceScopeNarrowed()", html)
+        self.assertIn("function completeSourceServerList()", html)
+        self.assertIn("state.sourceServersNextMarker && !sourceScopeNarrowed()", html)
+        self.assertIn("await completeSourceServerList();", html)
+        # 服务端单次有台数上限：撞到上限后要按游标继续追加。
+        self.assertIn("all: fetchAll,\n            marker: rebuilt ? '' : (state.sourceServersNextMarker || '')", html)
+        self.assertIn("await loadSourceServers(false, { all: true, append: true });", html)
 
-    def test_rule_matching_supports_dry_run_and_apply(self):
+    def test_filter_options_sync_back_to_state(self):
         html = self._html()
 
-        self.assertIn("function ruleMatches(rule, server)", html)
-        self.assertIn("function applyRulesToPlan(dryRun)", html)
-        self.assertIn("function updateRuleHits()", html)
-        self.assertIn("规则预览：命中", html)
+        # 下拉重建后，旧值在新清单里不存在时必须回落成"不过滤"并回读 state，
+        # 否则界面显示"全部 AZ…"，内部仍按旧值过滤，全选就什么都勾不上。
+        self.assertIn("sel.value = options.indexOf(current) >= 0 ? current : '';", html)
+        self.assertIn("readVmFilters();\n}\n\nfunction readVmFilters()", html)
+
+    def test_select_all_reports_its_scope(self):
+        html = self._html()
+
+        self.assertIn("勾选当前筛选结果（' + pending + ' 台）", html)
+        self.assertIn("已勾选当前结果的 ' + targets.length + ' 台；源项目还有更多 VM 未加载", html)
+
+    def test_list_merge_dedupes_by_server_id(self):
+        html = self._html()
+
+        self.assertIn("function mergeSourceServers(existing, incoming)", html)
+        self.assertIn("mergeSourceServers(state.sourceServers, data.servers || [])", html)
+
+    def test_select_all_ticks_boxes_before_fetching_networks(self):
+        html = self._html()
+
+        # 取网卡信息要几秒，勾选状态不该等它：先把整表勾上（网卡列转「获取中…」），
+        # 再 await 取数并补一遍。反过来先 await 再重绘，几百台时复选框会晚几秒才变勾。
+        self.assertIn("function markSourceNetPending(pending)", html)
+        self.assertIn(
+            "markSourceNetPending(true);\n    renderSourceServers();\n    let missing = 0;",
+            html,
+        )
+        self.assertIn("markSourceNetPending(true);\n    updateSourceRow(server);", html)
+        self.assertIn("function setServerSelected(server, checked)", html)
+
+    def test_job_vm_selection_survives_poll_rerender(self):
+        html = self._html()
+
+        # 作业详情每 3 秒轮询重绘 VM 表，勾选必须存在 state 里，重绘后回填。
+        self.assertIn("function vmCheckedNames()", html)
+        self.assertIn("ck.checked = checked.has(vm.name);", html)
+        self.assertIn("ck.addEventListener('change', () => setVmChecked(vm.name, ck.checked));", html)
+        self.assertIn("const names = Array.from(vmCheckedNames());", html)
+        self.assertNotIn("$$('#vm-rows .vm-ck:checked')", html)
+
+
+class PlanPreviewRenderTest(unittest.TestCase):
+    def setUp(self):
+        self.client = app_module.app.test_client()
+
+    def _html(self) -> str:
+        return self.client.get("/").get_data(as_text=True)
 
     def test_plan_preview_shows_pool_footprint(self):
         html = self._html()
@@ -94,6 +139,29 @@ class MigrationPolicyRenderTest(unittest.TestCase):
         self.assertIn("function renderPlanPreview()", html)
         self.assertIn("峰值并发盘数 ≈", html)
         self.assertIn("按需扩到并发上限", html)
+
+
+class StrategyTemplateRemovalTest(unittest.TestCase):
+    """策略模板已下线：前端入口、规则映射与三个后端接口都不该再存在。"""
+
+    def setUp(self):
+        self.client = app_module.app.test_client()
+
+    def test_policy_endpoints_are_gone(self):
+        self.assertEqual(self.client.get("/api/policies").status_code, 404)
+        self.assertEqual(self.client.post("/api/policies", json={}).status_code, 404)
+        self.assertEqual(self.client.delete("/api/policies/whatever").status_code, 404)
+
+    def test_frontend_surface_is_removed(self):
+        html = self.client.get("/").get_data(as_text=True)
+
+        for selector in ('policy-select', 'policy-apply', 'policy-save',
+                         'policy-delete', 'policy-rules-body', 'policy-rule-apply'):
+            self.assertNotIn(f'id="{selector}"', html)
+        for snippet in ('function ruleMatches(', 'function applyRulesToPlan(',
+                        'function updateRuleHits(', 'POLICY_PARAM_FIELDS',
+                        '/api/policies'):
+            self.assertNotIn(snippet, html)
 
 
 class RelayQueueRenderTest(unittest.TestCase):

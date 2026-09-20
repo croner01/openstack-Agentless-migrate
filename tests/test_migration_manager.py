@@ -1089,5 +1089,68 @@ class CancelClassificationTest(unittest.TestCase):
         self.assertTrue(vm.volumes[0].error)
 
 
+class VolumeIsolationTest(unittest.TestCase):
+    """单盘意外异常必须只判该盘失败，不能连坐整台 VM。
+
+    回归背景：``finalize_incremental_volume`` 曾经只捕获少数异常，裸
+    ``JSONDecodeError``/``KeyError`` 会一路冒到 ``future.result()``，整台 VM
+    直接判死，另外几块盘也一起停在半程。
+    """
+
+    def test_unexpected_volume_exception_is_isolated_per_volume(self):
+        def fake_replace(source_rbd_name, target_rbd_name, **kwargs):
+            if source_rbd_name == "volume-s1":
+                raise KeyError("size")
+            return True
+
+        ceph_utils = mock.Mock()
+        ceph_utils.replace_rbd_data.side_effect = fake_replace
+        manager = MigrationManager(None, None, ceph_utils=ceph_utils)
+        vm = VmTask(name="vm1", target_az="az1")
+        vm.volumes = [
+            VolumeTask(
+                source_volume_id="s1",
+                source_rbd_name="volume-s1",
+                target_volume_id="t1",
+                target_rbd_name="volume-t1",
+            ),
+            VolumeTask(
+                source_volume_id="s2",
+                source_rbd_name="volume-s2",
+                target_volume_id="t2",
+                target_rbd_name="volume-t2",
+            ),
+        ]
+
+        failed = manager._copy_volumes(vm, max_workers=1)
+
+        self.assertEqual([v.source_rbd_name for v in failed], ["volume-s1"])
+        self.assertEqual(vm.volumes[0].status, VolumeStatus.FAILED)
+        self.assertIn("RBD 替换异常", vm.volumes[0].error)
+        # 同批的另一块盘不受影响，照常拷完。
+        self.assertEqual(vm.volumes[1].status, VolumeStatus.SUCCESS)
+
+    def test_unexpected_volume_exception_still_cleans_stage_image(self):
+        def fake_replace(*_args, **_kwargs):
+            raise ValueError("boom")
+
+        ceph_utils = mock.Mock()
+        ceph_utils.replace_rbd_data.side_effect = fake_replace
+        manager = MigrationManager(None, None, ceph_utils=ceph_utils)
+        vm = VmTask(name="vm1", target_az="az1")
+        vm.volumes = [
+            VolumeTask(
+                source_volume_id="s1",
+                source_rbd_name="volume-s1",
+                target_volume_id="t1",
+                target_rbd_name="volume-t1",
+            )
+        ]
+
+        manager._copy_volumes(vm, max_workers=1)
+
+        # 半份数据的暂存镜像必须顺手清掉，否则会一直占容量。
+        ceph_utils.remove_stage_image.assert_called_once_with("volume-t1")
+
 if __name__ == "__main__":
     unittest.main()

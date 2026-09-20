@@ -239,7 +239,13 @@ class RelayPool:
         self._growth_failures = 0
         # acquire/release/sweep 都是"读-改-写"节点状态，必须串行化，否则
         # 两个拷贝任务会同时抢到同一台中转机（同一数据端口互相踩踏）。
-        self._lock = threading.Lock()
+        # 用 RLock：_refresh_from_agent 内部也要取这把锁，而 acquire/sweep
+        # 会在持锁状态下调用它。
+        self._lock = threading.RLock()
+        #: 待记录宿主诊断的节点（node_id -> node）。_log_host 会调 Nova 查实例，
+        #: 属于云调用，绝不能持锁执行：由持锁的一方入队、出锁后再打日志。
+        self._host_log_pending: dict[str, RelayNode] = {}
+        self._host_logged: set[str] = set()
 
     def provision(self) -> None:
         """按初始规模创建中转机，cloud-init 注入注册令牌。
@@ -306,7 +312,11 @@ class RelayPool:
             root_volume_id=str(getattr(server, "root_volume_id", "") or ""),
             created_at=time.time(),
         )
-        self.nodes.append(node)
+        # 建机（Nova 调用）在锁外跑，但节点列表的变更仍要进锁：否则扩容线程
+        # 追加节点的同时，acquire/sweep/rebuild 正在遍历或按 index 弹出，
+        # 列表位置会和 slot 名字对不上。
+        with self._lock:
+            self.nodes.append(node)
         return node
 
     def rebuild(self, node_id: str) -> RelayNode | None:
@@ -323,7 +333,10 @@ class RelayPool:
                 )
                 return None
             self._delete_root_volume(node)
-            self.nodes.pop(index)
+            with self._lock:
+                self.nodes.pop(index)
+                self._host_log_pending.pop(node.node_id, None)
+                self._host_logged.discard(node.node_id)
             self.state.drop_by_name(node.name)
             return self.provision_one(index)
         return None
@@ -369,6 +382,8 @@ class RelayPool:
             raise TimeoutError(
                 "中转机 agent 注册超时: " + "; ".join(self._describe_pending(pending))
             ) from exc
+        finally:
+            self._flush_host_logs()
 
     def _describe_pending(self, pending: list[RelayNode]) -> list[str]:
         """注册超时时给出 Nova 侧现状，便于判断是没起来还是连不上平台。"""
@@ -408,6 +423,7 @@ class RelayPool:
         返回 None（由搬运器按「等待空闲槽位」排队），下一次轮询再取。
         """
         grow_index: int | None = None
+        claimed: RelayNode | None = None
         with self._lock:
             for node in self.nodes:
                 if node.state == "provisioning":
@@ -422,16 +438,26 @@ class RelayPool:
                         continue
                     node.state = "busy"
                     node.current_task_id = task_id
-                    return node
-            if len(self.nodes) < self.size and not self._growing:
+                    claimed = node
+                    break
+            if claimed is None and len(self.nodes) < self.size and not self._growing:
                 self._growing = True
                 grow_index = len(self.nodes)
+        # 出锁再打云调用/日志，持锁期间只做内存状态变更。
+        self._flush_host_logs()
+        if claimed is not None:
+            return claimed
         if grow_index is not None:
             self._grow_one(grow_index)
         return None
 
     def _grow_one(self, index: int) -> None:
-        """扩容一台机器；失败只记日志，等待逻辑照常按"池满"处理。"""
+        """扩容一台机器；失败只记日志，等待逻辑照常按"池满"处理。
+
+        ``provision_one`` 会调 Nova 建机（数秒到数分钟），必须在锁外执行：
+        否则整个扩容期间其它卷的 acquire/release/sweep 全被池锁挡住，页面表现
+        为"卡住不动"。``_growing`` 已保证同一时刻只有一路在扩容。
+        """
         try:
             with self._lock:
                 if len(self.nodes) != index or len(self.nodes) >= self.size:
@@ -443,7 +469,11 @@ class RelayPool:
                     len(self.nodes) + 1,
                     self.size,
                 )
-                self.provision_one(index)
+            node = self.provision_one(index)
+            # 建机提交后 agent 可能已经注册完，顺手转 ready，少等一轮轮询。
+            self._refresh_from_agent(node)
+            self._flush_host_logs()
+            with self._lock:
                 self._growth_failures = 0
         except Exception:  # noqa: BLE001 - 扩容失败不影响排队等待/超时语义
             with self._lock:
@@ -456,18 +486,35 @@ class RelayPool:
                 self._growing = False
 
     def _refresh_from_agent(self, node: RelayNode) -> bool:
-        """agent 注册后把节点提升为 ready；返回是否已就绪。"""
-        agent = self.state.find_by_name(node.name)
-        if agent is None:
-            return False
-        node.session_id = agent.session_id
-        node.data_address = agent.data_address
-        node.data_port = agent.data_port
-        node.ssh_public_key = agent.ssh_public_key
-        node.agent_version = getattr(agent, "version", "") or ""
-        node.state = "ready"
-        self._log_host(node)
+        """agent 注册后把节点提升为 ready；返回是否已就绪。
+
+        只改内存状态：宿主诊断（``_log_host`` 会查 Nova 实例）放到
+        ``_host_log_pending``，由调用方在锁外 ``_flush_host_logs``。否则每个
+        新节点注册都会在持有池锁时打一次云调用，把其它卷的 acquire/release
+        一起卡住。
+        """
+        with self._lock:
+            agent = self.state.find_by_name(node.name)
+            if agent is None:
+                return False
+            node.session_id = agent.session_id
+            node.data_address = agent.data_address
+            node.data_port = agent.data_port
+            node.ssh_public_key = agent.ssh_public_key
+            node.agent_version = getattr(agent, "version", "") or ""
+            node.state = "ready"
+            if node.node_id not in self._host_logged:
+                self._host_log_pending[node.node_id] = node
         return True
+
+    def _flush_host_logs(self) -> None:
+        """锁外补记新就绪节点的宿主；纯诊断，失败不影响调度。"""
+        with self._lock:
+            pending = list(self._host_log_pending.values())
+            self._host_log_pending.clear()
+            self._host_logged.update(node.node_id for node in pending)
+        for node in pending:
+            self._log_host(node)
 
     def has_live_holder(self) -> bool:
         """池里是否有"迟早会释放槽位"的持有者/可用节点。
@@ -536,7 +583,9 @@ class RelayPool:
                 if not alive and node.state != "unhealthy":
                     node.state = "unhealthy"
                     changed.append(node.node_id)
-            return changed
+        # 出锁再打云调用（sweep 是被巡检线程高频调用的）。
+        self._flush_host_logs()
+        return changed
 
     def _provision_grace(self) -> float:
         """建机到注册的宽限期：给足 boots + cloud-init 下载 agent 的时间。"""

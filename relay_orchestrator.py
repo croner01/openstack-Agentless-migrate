@@ -385,6 +385,19 @@ class RelayVolumeMover:
             """
             self._save(record, phase=record.phase)
 
+        def remember_source_copy(created: Any) -> None:
+            """快照/派生卷一建出来就登记 id。
+
+            等待 available 可能几小时，期间超时、取消或进程退出都可能发生；
+            不先登记的话这两个资源在台账里没有指针，对账 GC 扫不到，会一直
+            占着存储配额（只建出快照就失败时 derived_volume_id 为空）。
+            """
+            self._save(
+                record,
+                snapshot_id=str(getattr(created, "snapshot_id", "") or ""),
+                derived_volume_id=str(getattr(created, "derived_volume_id", "") or ""),
+            )
+
         try:
             if reuse_source_copy:
                 copy = self._reuse_source_copy(
@@ -404,6 +417,7 @@ class RelayVolumeMover:
                     size=int(volume.size or 0),
                     volume_type=resolved_source_type,
                     on_wait=touch,
+                    on_created=remember_source_copy,
                 )
             else:
                 reused = True
@@ -438,18 +452,27 @@ class RelayVolumeMover:
                     size=int(volume.size or 0),
                     volume_type=target_volume_type or self.target_volume_type or None,
                     on_wait=touch,
+                    # 同样先登记再等 available：否则等待失败时这块空白卷
+                    # 在台账里没有指针，只能永久占配额。
+                    on_created=lambda volume_id: self._save(
+                        record, target_volume_id=volume_id
+                    ),
                 )
             self._save(
                 record, phase="attaching_target", target_volume_id=target_volume_id
             )
         except Exception as exc:
             retained = False
-            if reused and copy is not None:
+            # create_source_copy 中途失败时它不会返回，局部 copy 仍是 None；但
+            # remember_source_copy 已经把刚建出来的快照/派生卷登记到台账了，
+            # 必须按台账回收，否则这些资源再也没人认领。
+            pending = copy if copy is not None else self._copy_from_record(record)
+            if reused and pending is not None:
                 # 复用的派生卷仍然有效：保留它，别让"建目标卷失败"把几小时的
                 # 派生结果一起删掉，下次重试还能直接用。
                 retained = self._retain_copy(
                     record,
-                    copy,
+                    pending,
                     reason=f"准备阶段失败：{type(exc).__name__}: {exc}",
                 )
             if not retained:
@@ -458,7 +481,7 @@ class RelayVolumeMover:
                     PreparedVolume(
                         volume=volume,
                         record=record,
-                        copy=copy,
+                        copy=pending,
                         target_volume_id="",
                         index=index,
                     )
@@ -470,6 +493,17 @@ class RelayVolumeMover:
             copy=copy,
             target_volume_id=target_volume_id,
             index=index,
+        )
+
+    @staticmethod
+    def _copy_from_record(record: Any) -> Any | None:
+        """按台账里已登记的 id 还原 SourceCopy；一个都没有时返回 None。"""
+        snapshot_id = str(getattr(record, "snapshot_id", "") or "")
+        derived_volume_id = str(getattr(record, "derived_volume_id", "") or "")
+        if not snapshot_id and not derived_volume_id:
+            return None
+        return SourceCopy(
+            snapshot_id=snapshot_id, derived_volume_id=derived_volume_id
         )
 
     def discard(self, prepared: PreparedVolume) -> None:

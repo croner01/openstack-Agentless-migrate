@@ -10,7 +10,10 @@ import tempfile
 import threading
 import unittest
 
+from unittest import mock
+
 import app as app_module
+from excel_parser import MigrationRow
 from job_manager import JobManager
 from state_machine import JobStatus
 
@@ -154,6 +157,47 @@ class ZombieWorkerDetectionTest(unittest.TestCase):
         )
 
         self.assertFalse(any("没有执行线程" in hint for hint in hints))
+
+
+class DuplicateVmSubmitTest(unittest.TestCase):
+    """同一台 VM 已在运行中作业里时，重复提交要 409，而不是又起一个作业。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_tmp = tempfile.TemporaryDirectory()
+        self._orig_upload = app_module.app.config["UPLOAD_FOLDER"]
+        app_module.app.config["UPLOAD_FOLDER"] = self.tmp.name
+
+    def tearDown(self):
+        app_module.app.config["UPLOAD_FOLDER"] = self._orig_upload
+        self.tmp.cleanup()
+        self.state_tmp.cleanup()
+
+    def test_duplicate_vm_submit_is_rejected_with_conflict(self):
+        manager = JobManager(
+            state_file=os.path.join(self.state_tmp.name, "jobs_state.json")
+        )
+        manager.create_job(
+            [MigrationRow(vm_name="vm-1", target_az="az-1")], reserve_vms=True
+        )
+        payload = {"data_channel": "relay", "selected_rows": _selected_rows()}
+
+        with mock.patch.object(app_module, "job_manager", manager), \
+                mock.patch.object(
+                    app_module, "parse_relay_options", return_value=None
+                ), \
+                mock.patch.object(
+                    app_module, "_build_migrate_options", return_value={}
+                ), \
+                mock.patch.object(app_module, "_launch_job_worker") as launch:
+            with app_module.app.test_client() as client:
+                resp = client.post("/api/migrate", data=payload)
+
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("vm-1", resp.get_json()["error"])
+        launch.assert_not_called()
+        # 被拒绝的请求不能留下空作业目录。
+        self.assertEqual([], os.listdir(self.tmp.name))
 
 
 if __name__ == "__main__":

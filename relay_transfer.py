@@ -4,7 +4,9 @@
 """
 from __future__ import annotations
 
+import errno
 import hashlib
+import logging
 import os
 import re
 import socket
@@ -78,6 +80,39 @@ class TransferError(RuntimeError):
 
 
 MIN_THROTTLE_SLEEP = 0.0005
+
+#: 建立连接后"完全没有数据帧流动"的兜底上限（秒）。
+#:
+#: 不能省：``socket.accept()`` 返回的连接会被 CPython 强制切回阻塞模式
+#: （监听 socket 设过超时时也一样，见 Lib/socket.py 的 accept()），所以对端被
+#: 强杀/网络分区（收不到 FIN、也收不到 RST）时，接收线程会永远阻塞在 read 上，
+#: 既占住 agent 的 worker 槽位又让平台一直等结果。0 表示不限时（仅测试用）。
+DEFAULT_READ_TIMEOUT = 600.0
+
+#: ``fsync`` 明确表示"本设备不支持"的 errno：这类才算可忽略，其余一律上抛，
+#: 否则"数据没落盘"会被静默当成成功。
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.ENOSYS}
+)
+
+
+def _sync_device(handle, path: str = "") -> None:
+    """把已写入的数据真正落到设备。
+
+    ``flush()`` 只把 Python 的缓冲区交给内核，脏页仍在页缓存里；随后平台会做
+    摘要校验（读的也是页缓存，校验不出来）并卸载卷、甚至强删中转机，脏页可能
+    直接丢失。因此这里必须 ``fsync``。
+    """
+    handle.flush()
+    try:
+        os.fsync(handle.fileno())
+    except OSError as exc:
+        if exc.errno in _FSYNC_UNSUPPORTED_ERRNOS:
+            logging.warning(
+                "[RELAY] 设备不支持 fsync（%s），跳过落盘等待: %s", exc.errno, path
+            )
+            return
+        raise TransferError(f"数据落盘失败（fsync {path or '-'}）: {exc}") from exc
 
 
 #: 「限速时段」形如 ``22:00-06:00``，可追加重定位偏移 ``@+08:00`` 指定时区；
@@ -381,10 +416,22 @@ def receive_device(
     ready_event: Event | None = None,
     on_listening: Callable[[], None] | None = None,
     accept_timeout: float | None = None,
+    read_timeout: float | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
     hole_mode: str = "skip",
     stats: TransferStats | None = None,
 ) -> int:
-    """监听一次连接并把数据写入 dst_path，返回已处理字节数。"""
+    """监听一次连接并把数据写入 dst_path，返回已处理字节数。
+
+    ``read_timeout`` 是"连接建立后多久收不到任何一帧就判定对端已死"的上限
+    （默认 ``DEFAULT_READ_TIMEOUT``，``0`` = 不限时）。``is_cancelled`` 会被
+    周期询问，让平台的取消指令能打断正在等待/接收的目标端。
+    """
+    limit = DEFAULT_READ_TIMEOUT if read_timeout is None else float(read_timeout)
+
+    def cancelled() -> bool:
+        return bool(is_cancelled is not None and is_cancelled())
+
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((listen_host, listen_port))
@@ -404,7 +451,18 @@ def receive_device(
                 f"目标端在 {accept_timeout}s 内没有等到发送端连接"
             ) from exc
         with conn, conn.makefile("rb") as reader:
-            handshake = decode_handshake(reader.readline(HANDSHAKE_LIMIT))
+            if limit > 0:
+                # 必须显式设置：accept() 返回的连接会被强制切回阻塞模式
+                # （监听 socket 设过超时时也一样），不设就永远读不到超时。
+                conn.settimeout(limit)
+            try:
+                handshake = decode_handshake(reader.readline(HANDSHAKE_LIMIT))
+            except socket.timeout as exc:
+                if cancelled():
+                    raise TransferError("目标端接收被取消") from exc
+                raise TransferError(
+                    f"目标端 {limit:.0f}s 内没有收到握手（对端未连上或已失联）"
+                ) from exc
             if handshake["ticket"] != expected_ticket:
                 conn.sendall(b"DENIED\n")
                 raise TransferError("ticket mismatch")
@@ -415,7 +473,19 @@ def receive_device(
             processed = 0
             with open(dst_path, "r+b") as target:
                 while processed < length:
-                    kind, chunk_offset, chunk_length, payload = read_frame(reader)
+                    if cancelled():
+                        raise TransferError("目标端接收被取消")
+                    try:
+                        kind, chunk_offset, chunk_length, payload = read_frame(reader)
+                    except socket.timeout as exc:
+                        # 对端被强杀/网络分区时收不到 FIN，只会静默；没有这道闸
+                        # 接收线程会永远挂着，槽位再也放不出来。
+                        if cancelled():
+                            raise TransferError("目标端接收被取消") from exc
+                        raise TransferError(
+                            f"目标端 {limit:.0f}s 内没有收到任何数据，判定对端已失联"
+                            f"（已接收 {processed}/{length} 字节）"
+                        ) from exc
                     if kind == "eof":
                         raise TransferError("truncated stream")
                     if chunk_offset != offset + processed:
@@ -433,7 +503,9 @@ def receive_device(
                         processed += len(payload)
                     if progress_cb is not None:
                         progress_cb(processed)
-                target.flush()
+                # 校验读的是页缓存，不落盘就查不出"数据只在缓存里"；必须在
+                # 上报成功前 fsync，否则随后卸载/强删中转机会丢掉脏页。
+                _sync_device(target, dst_path)
     return processed
 
 

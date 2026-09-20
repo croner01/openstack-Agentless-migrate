@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any, Callable
 
 from relay_protocol import DEFAULT_CHUNK
@@ -205,6 +205,10 @@ def execute_task(
                 progress_cb=progress,
                 ready_event=ready_event,
                 accept_timeout=float(task.get("accept_timeout") or 0) or None,
+                # 平台没下发时用模块默认值兜底：对端失联（收不到 FIN）时必须
+                # 自己超时退出，否则这个 worker 槽位永久挂死。
+                read_timeout=float(task.get("read_timeout") or 0) or None,
+                is_cancelled=lambda: cancel_flag["requested"],
                 on_listening=lambda: client.report_ready(task_id),
                 hole_mode=hole_mode,
                 stats=stats,
@@ -291,6 +295,7 @@ class AgentRunner:
         self._sleep = sleeper
         self.session_id = ""
         self.heartbeat_interval = 5.0
+        self._register_lock = Lock()
 
     def _register(self, name: str, slots_total: int) -> str:
         payload = {
@@ -355,8 +360,9 @@ class AgentRunner:
                     self._heartbeat(self.session_id)
             except urllib.error.HTTPError as exc:
                 if exc.code in (401, 404):
-                    # 会话失效（平台重启或令牌轮换）：重新注册。
-                    self.register()
+                    # 会话失效（平台重启或令牌轮换）：重新注册。与 worker 共用
+                    # 同一把锁，避免心跳和 worker 各自注册、互相顶掉 session。
+                    self._reregister()
             except urllib.error.URLError as exc:
                 # 平台/网络短暂不可用：退避后继续心跳，不能因为一次抖动退出进程。
                 logging.warning(
@@ -369,6 +375,15 @@ class AgentRunner:
         for thread in threads:
             thread.join(timeout=1.0)
 
+    def _reregister(self) -> None:
+        """会话失效时的重新注册；多个 worker 同时发现时只让一个真的注册。
+
+        不串行化的话 N 个 worker 会各自注册一次、互相顶掉对方的 session
+        （注册按名字作废旧会话），表现为反复 401。
+        """
+        with self._register_lock:
+            self.register()
+
     def _run_worker(self, slot: int, stop: Event) -> None:
         while not stop.is_set():
             try:
@@ -378,6 +393,21 @@ class AgentRunner:
                     self._worker()
             except urllib.error.HTTPError as exc:
                 if exc.code in (401, 404):
+                    # 会话失效（平台重启/令牌轮换/同名重注册）。原先这里是裸
+                    # continue：跳过循环末尾的 sleep 会变成全速空转，既打爆
+                    # 平台也永远恢复不了。改为退避 + 重新注册。
+                    logging.warning(
+                        "[MIGRATION] relay worker 会话失效（HTTP %s），重新注册 slot=%s",
+                        exc.code,
+                        slot,
+                    )
+                    try:
+                        self._reregister()
+                    except Exception:  # noqa: BLE001 - 注册失败退避后重试
+                        logging.exception(
+                            "[MIGRATION] relay worker 重新注册失败 slot=%s", slot
+                        )
+                    self._sleep(5.0)
                     continue
             except urllib.error.URLError as exc:
                 # 网络不可达：避免每秒刷一条完整堆栈，退避后重试。

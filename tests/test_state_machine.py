@@ -145,13 +145,30 @@ class MigrationJobTest(unittest.TestCase):
 
         self.assertEqual(VmTask.from_dict(payload).relay_disks, [])
 
-    def test_job_completed_when_all_vms_terminal(self):
+    def test_job_failed_when_any_vm_failed(self):
+        """全落终态但有一台失败：作业是 failed，不是 completed。"""
         job = MigrationJob(id="j1")
         job.vms = [
             VmTask(name="vm1", target_az="az1", status=VmStatus.SUCCESS),
             VmTask(name="vm2", target_az="az1", status=VmStatus.FAILED),
         ]
-        self.assertEqual(job.refresh_status(), "completed")
+        self.assertEqual(job.refresh_status(), JobStatus.FAILED.value)
+        self.assertEqual(job.status, JobStatus.FAILED)
+
+    def test_job_failed_when_preflight_failed(self):
+        job = MigrationJob(id="j1")
+        job.vms = [
+            VmTask(name="vm1", target_az="az1", status=VmStatus.PREFLIGHT_FAILED),
+        ]
+        self.assertEqual(job.refresh_status(), JobStatus.FAILED.value)
+
+    def test_job_completed_only_when_all_vms_succeed(self):
+        job = MigrationJob(id="j1")
+        job.vms = [
+            VmTask(name="vm1", target_az="az1", status=VmStatus.SUCCESS),
+            VmTask(name="vm2", target_az="az1", status=VmStatus.SUCCESS),
+        ]
+        self.assertEqual(job.refresh_status(), JobStatus.COMPLETED.value)
 
     def test_job_stays_running_while_vms_pending(self):
         job = MigrationJob(id="j1")

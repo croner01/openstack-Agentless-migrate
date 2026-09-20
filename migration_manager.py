@@ -193,9 +193,13 @@ class MigrationManager:
                 size=source_data["size"],
                 volume_type=options.get("target_volume_type"),
             )
+            # 先登记再等待：等待可能几小时，中途超时/取消/进程退出时若还没
+            # 登记，这块目标卷就没进 created_resources，页面上的「释放目标资源」
+            # 找不到它，只能永久占着目标云配额。
+            vm.created_resources.append(f"volume:{target_volume.id}")
+            self._persist()
             self.target_os.wait_volume_status(target_volume.id)
             target_data_volume_ids.append(target_volume.id)
-            vm.created_resources.append(f"volume:{target_volume.id}")
             logging.info(
                 "[MIGRATION] VM %s 数据卷创建完成: %s (源 %s)",
                 vm.name,
@@ -1852,9 +1856,47 @@ class MigrationManager:
             )
             self._persist()
 
+        def guarded_copy_one(volume: VolumeTask) -> None:
+            """单盘拷贝的异常边界：一块盘的意外异常不能连坐整台 VM。
+
+            这里必须发生在 ``copy_one`` 之外，否则 ``future.result()`` 会把
+            worker 线程里的任意异常（裸 ``JSONDecodeError``/``KeyError`` 等）
+            重新抛到主线程，直接判死整台 VM，既不进"失败盘等待重试"流程，
+            也看不到是哪块盘坏了。``CopyStalledError`` 保持原有语义继续上抛，
+            让 VM 错误文案带真实根因。
+            """
+            try:
+                copy_one(volume)
+            except CopyStalledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 单盘失败隔离，不连坐整机
+                logging.exception(
+                    "[MIGRATION] VM %s 卷 %s -> %s 拷贝异常: %s",
+                    vm.name,
+                    volume.source_rbd_name,
+                    volume.target_rbd_name,
+                    exc,
+                )
+                volume.status = VolumeStatus.FAILED
+                volume.error = (
+                    f"RBD 替换异常: {volume.source_rbd_name} -> "
+                    f"{volume.target_rbd_name}: {exc}"
+                )
+                # 例外路径同样要清掉半份数据的暂存镜像，否则它会一直占容量；
+                # 清理本身是尽力而为，失败不影响本盘的失败结论。
+                try:
+                    mover.on_failure(volume)
+                except Exception:  # noqa: BLE001 - 清理失败不改写迁移结论
+                    logging.exception(
+                        "[MIGRATION] VM %s 卷 %s 失败清理异常",
+                        vm.name,
+                        volume.source_rbd_name,
+                    )
+                self._persist()
+
         if max_workers <= 1 or len(targets) <= 1:
             for volume in targets:
-                copy_one(volume)
+                guarded_copy_one(volume)
                 self._check_stop()
         else:
             with concurrent.futures.ThreadPoolExecutor(
@@ -1866,7 +1908,7 @@ class MigrationManager:
                         volume.status = VolumeStatus.FAILED
                         volume.error = "迁移被停机信号中断"
                         continue
-                    futures.append(executor.submit(copy_one, volume))
+                    futures.append(executor.submit(guarded_copy_one, volume))
                 for future in concurrent.futures.as_completed(futures):
                     future.result()
                 self._check_stop()

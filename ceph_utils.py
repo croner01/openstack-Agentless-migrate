@@ -1241,7 +1241,18 @@ class CephUtils:
             ],
             capture=True,
         )
-        if json.loads(snap_output):
+        try:
+            target_snaps = json.loads(snap_output)
+        except (json.JSONDecodeError, TypeError) as exc:
+            # 快照列表解析不出来就无法确认目标卷是否干净，宁可拒绝换入也不能
+            # 把裸 JSONDecodeError 抛上去把整台 VM 判死（换入失败是可重试的）。
+            logging.error(
+                "[MIGRATION] 目标 RBD %s 快照列表解析失败，拒绝换入: %s",
+                target_rbd_name,
+                exc,
+            )
+            return False
+        if target_snaps:
             logging.error(
                 "[MIGRATION] 目标 RBD %s 存在快照，拒绝换入", target_rbd_name
             )
@@ -1260,7 +1271,17 @@ class CephUtils:
             capture=True,
         )
         self._remove_image(self.target_conf, self.target_pool, target_rbd_name)
-        if json.loads(stage_snaps):
+        try:
+            stage_snap_list = json.loads(stage_snaps)
+        except (json.JSONDecodeError, TypeError) as exc:
+            # 解析失败只影响"顺手清快照"，不能因此中断换入。
+            logging.warning(
+                "[MIGRATION] 暂存镜像 %s 快照列表解析失败，跳过清理: %s",
+                stage_spec,
+                exc,
+            )
+            stage_snap_list = None
+        if stage_snap_list:
             # 换入前清掉迁移过程中在暂存卷上积累的 mig-* 快照，避免把迁移
             # 中间态留在最终的 Cinder 卷上；放在删除目标卷之后，失败也不影响
             # 重试（重试仍需要这些快照做最后一轮增量），且清不掉只告警不中断。
@@ -1446,6 +1467,11 @@ class CephUtils:
             return False
         except (subprocess.CalledProcessError, OSError) as exc:
             logging.error("[MIGRATION] 增量迁移失败: %s", exc)
+            return False
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            # rbd JSON 输出解析失败/字段缺失原先会直接冒泡，把整台 VM 判死；
+            # 这里降级成"本卷失败可重试"，与 replace_rbd_data 的处理保持一致。
+            logging.error("[MIGRATION] 增量迁移信息解析失败: %s", exc)
             return False
 
 

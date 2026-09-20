@@ -131,9 +131,12 @@ class JobManagerTest(unittest.TestCase):
                 vm.phase = "success"
 
         self.manager.execute(job, run, {})
-        self.assertEqual(job.status.value, "completed")
+        # 一台失败不影响其它 VM 跑完，但整单结果必须是 failed：只看"都落终态"
+        # 会把"有一台没迁过去"的任务显示成已完成。
         self.assertEqual(job.vms[0].status, VmStatus.FAILED)
         self.assertEqual(job.vms[1].status, VmStatus.SUCCESS)
+        self.assertEqual(job.status.value, "failed")
+        self.assertIn("1 台 VM 迁移失败", job.error or "")
 
     def test_execute_backstop_marks_vm_failed(self):
         job = self.manager.create_job(
@@ -1001,6 +1004,82 @@ class JobResumeTest(unittest.TestCase):
         # 续跑入口可用：未被取消的作业能原地复位重跑。
         resumed = self.manager.resume(job.id)
         self.assertEqual(resumed.vms[0].status, VmStatus.QUEUED)
+
+
+class VmOwnershipTest(unittest.TestCase):
+    """同一台源 VM 不能被两个运行中的作业同时迁移。
+
+    回归背景：服务端原先不记录"谁在迁移哪台 VM"，两个作业可以对同一台源机
+    同时打快照/关机，最后各建一套目标机。
+    """
+
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.manager = JobManager(
+            state_file=os.path.join(self._tmp_dir.name, "jobs_state.json")
+        )
+
+    def tearDown(self):
+        self._tmp_dir.cleanup()
+        logging.disable(logging.NOTSET)
+
+    @staticmethod
+    def _row(name):
+        return MigrationRow(vm_name=name, target_az="az1")
+
+    def test_duplicate_reservation_is_rejected(self):
+        owner = self.manager.create_job([self._row("vm-a")], reserve_vms=True)
+
+        with self.assertRaises(ValueError) as ctx:
+            self.manager.create_job([self._row("vm-a")], reserve_vms=True)
+
+        self.assertIn("vm-a", str(ctx.exception))
+        self.assertIn(owner.id, str(ctx.exception))
+
+    def test_reservation_is_opt_in(self):
+        """不显式要求互斥时保持原有语义，只关心作业对象的调用方不受影响。"""
+        self.manager.create_job([self._row("vm-a")])
+        self.manager.create_job([self._row("vm-a")])
+
+    def test_reservation_released_when_job_converges(self):
+        owner = self.manager.create_job([self._row("vm-a")], reserve_vms=True)
+
+        self.manager.cancel(owner.id)  # 没有执行线程 → 立即收敛并释放
+
+        self.manager.create_job([self._row("vm-a")], reserve_vms=True)
+
+    def test_resume_rejected_when_another_job_owns_the_vm(self):
+        self.manager.create_job([self._row("vm-a")], reserve_vms=True)
+        interrupted = self.manager.create_job([self._row("vm-a")])
+        interrupted.vms[0].mark_failed("boom")
+        interrupted.status = JobStatus.FAILED
+        interrupted.interrupted = True
+
+        with self.assertRaises(ValueError) as ctx:
+            self.manager.resume(interrupted.id)
+
+        self.assertIn("vm-a", str(ctx.exception))
+
+    def test_resume_registers_ownership(self):
+        interrupted = self.manager.create_job([self._row("vm-b")])
+        interrupted.vms[0].mark_failed("boom")
+        interrupted.status = JobStatus.FAILED
+        interrupted.interrupted = True
+
+        self.manager.resume(interrupted.id)
+
+        with self.assertRaises(ValueError):
+            self.manager.create_job([self._row("vm-b")], reserve_vms=True)
+
+    def test_restarted_manager_holds_no_stale_ownership(self):
+        """重启后没有作业在跑，占用表必须是空的，否则残留登记会挡住重提。"""
+        self.manager.create_job([self._row("vm-a")], reserve_vms=True)
+        self.manager.save_now()
+
+        restarted = JobManager(state_file=self.manager._state_file)
+
+        restarted.create_job([self._row("vm-a")], reserve_vms=True)
 
 
 if __name__ == "__main__":

@@ -205,6 +205,25 @@ def target_build_retry_jitter_default() -> float:
     )
 
 
+def pair_vm_and_server_ids(
+    vm_names: list[str],
+    server_ids: list[str] | None,
+) -> list[tuple[str, str]]:
+    """把两个数组按位置配对；长度不一致时按"没有 id"处理，避免索引错位。
+
+    app.py 拼缓存键与 OpenStackUtils 取数必须用同一套规则，否则会出现
+    「按 id 缓存、按名字查询」这类错位命中。
+    """
+    ids = list(server_ids or [])
+    aligned = len(ids) == len(vm_names)
+    pairs: list[tuple[str, str]] = []
+    for index, raw_name in enumerate(vm_names):
+        vm_name = str(raw_name or "").strip()
+        server_id = str(ids[index]).strip() if aligned else ""
+        pairs.append((vm_name, server_id))
+    return pairs
+
+
 class OpenStackUtils:
     def __init__(self, auth_args: dict[str, Any] | None = None, conn=None):
         """Wrap an openstacksdk connection.
@@ -522,25 +541,10 @@ class OpenStackUtils:
 
         每台 VM 的失败互相隔离：查不到的 VM 只在自己那份结果里带 ``error``。
         """
-        pairs = self._pair_vm_and_server_ids(vm_names, server_ids)
+        pairs = pair_vm_and_server_ids(vm_names, server_ids)
         if len(pairs) >= self.BULK_LOOKUP_MIN_VMS:
             return self._collect_briefs_bulk(pairs)
         return self._collect_briefs_per_vm(pairs)
-
-    @staticmethod
-    def _pair_vm_and_server_ids(
-        vm_names: list[str],
-        server_ids: list[str] | None,
-    ) -> list[tuple[str, str]]:
-        """把两个数组配对；长度不一致时按"没有 id"处理，避免索引错位。"""
-        ids = list(server_ids or [])
-        aligned = len(ids) == len(vm_names)
-        pairs: list[tuple[str, str]] = []
-        for index, raw_name in enumerate(vm_names):
-            vm_name = str(raw_name or "").strip()
-            server_id = str(ids[index]).strip() if aligned else ""
-            pairs.append((vm_name, server_id))
-        return pairs
 
     def _collect_briefs_per_vm(
         self,

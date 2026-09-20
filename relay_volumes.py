@@ -147,11 +147,16 @@ class VolumeLifecycle:
         size: int = 0,
         volume_type: str | None = None,
         on_wait: Callable[[float], None] | None = None,
+        on_created: Callable[["SourceCopy"], None] | None = None,
     ) -> SourceCopy:
         """对源卷打快照并派生一份可挂载的拷贝源。
 
         ``on_wait`` 在每 60s 打点时回调：这一段的等待可能长达几小时，调用方
         （台账）需要在等待期间保持时间戳新鲜，否则会被对账逻辑当成残留清理。
+
+        ``on_created`` 在资源**刚建出来**时回调（快照建好一次、派生卷建好再
+        一次）：等待 available 可能几小时，中途超时/取消时若还没登记，快照与
+        派生卷就成了没人认领的孤儿，会一直占着存储配额。
         """
         name = f"mig-{vm_name}-{index}"
         resolved_type = volume_type or self._source_volume_type(volume_id)
@@ -165,6 +170,8 @@ class VolumeLifecycle:
             self._describe_timeout(volume_timeout),
         )
         snapshot = self.source_os.create_volume_snapshot(volume_id=volume_id, name=name)
+        if on_created is not None:
+            on_created(SourceCopy(snapshot_id=snapshot.id, derived_volume_id=""))
         self.source_os.wait_snapshot_status(
             snapshot.id,
             timeout=snapshot_timeout,
@@ -183,6 +190,8 @@ class VolumeLifecycle:
             _raise_quota_hint(
                 exc, side="源端派生", size=size, volume_type=resolved_type or ""
             )
+        if on_created is not None:
+            on_created(SourceCopy(snapshot_id=snapshot.id, derived_volume_id=derived.id))
         self.source_os.wait_volume_status(
             derived.id,
             timeout=volume_timeout,
@@ -205,8 +214,13 @@ class VolumeLifecycle:
         size: int,
         volume_type: str | None = None,
         on_wait: Callable[[float], None] | None = None,
+        on_created: Callable[[str], None] | None = None,
     ) -> str:
-        """在目标云建空白卷，内容由中转机全量拷贝写入。"""
+        """在目标云建空白卷，内容由中转机全量拷贝写入。
+
+        ``on_created`` 在卷刚建出来（还没等 available）时回调，调用方据此立即
+        登记 id；等待失败时资源才有主可回收，不会变成孤儿卷。
+        """
         try:
             target = self.target_os.create_blank_volume(
                 name=name,
@@ -215,6 +229,8 @@ class VolumeLifecycle:
             )
         except Exception as exc:  # noqa: BLE001 - 配额类错误给出可操作提示
             _raise_quota_hint(exc, side="目标", size=size, volume_type=volume_type or "")
+        if on_created is not None:
+            on_created(str(getattr(target, "id", "") or ""))
         self.target_os.wait_volume_status(
             target.id,
             context=f"（目标端空白卷 {name}，{int(size or 0)}GiB）",
@@ -467,17 +483,29 @@ class VolumeLifecycle:
         return True, "可复用"
 
     def cleanup_source_copy(self, copy: SourceCopy, relay_server_id: str) -> None:
-        """清理派生卷与快照；任一步失败只记录，不阻塞后续清理。"""
-        if relay_server_id:
-            self._detach_best_effort(relay_server_id, copy.derived_volume_id)
-        if not self._delete_volume(copy.derived_volume_id) and relay_server_id:
+        """清理派生卷与快照；任一步失败只记录，不阻塞后续清理。
+
+        两个 id 都可能为空：只建出快照就失败时没有派生卷，反之亦然。空 id 直接
+        跳过，不要拿空字符串去调云 API。
+        """
+        derived_volume_id = str(getattr(copy, "derived_volume_id", "") or "")
+        snapshot_id = str(getattr(copy, "snapshot_id", "") or "")
+        if relay_server_id and derived_volume_id:
+            self._detach_best_effort(relay_server_id, derived_volume_id)
+        if (
+            derived_volume_id
+            and not self._delete_volume(derived_volume_id)
+            and relay_server_id
+        ):
             # Cinder 报 "must not be attached" 说明还有残留挂载：强制卸载后再删一次。
-            self._detach_best_effort(relay_server_id, copy.derived_volume_id, force=True)
-            self._delete_volume(copy.derived_volume_id)
+            self._detach_best_effort(relay_server_id, derived_volume_id, force=True)
+            self._delete_volume(derived_volume_id)
+        if not snapshot_id:
+            return
         try:
-            self.source_os.delete_volume_snapshot(copy.snapshot_id)
+            self.source_os.delete_volume_snapshot(snapshot_id)
         except Exception:  # noqa: BLE001
-            logging.exception("[MIGRATION] 删除快照失败 snapshot=%s", copy.snapshot_id)
+            logging.exception("[MIGRATION] 删除快照失败 snapshot=%s", snapshot_id)
 
     def _detach_best_effort(
         self, server_id: str, volume_id: str, *, force: bool = False
