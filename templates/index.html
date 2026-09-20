@@ -3866,6 +3866,54 @@ function vmDisksOf(vm) {
     return (vm.relay_disks && vm.relay_disks.length) ? vm.relay_disks : (vm.volumes || []);
 }
 
+/* 中转机通道：VM 级 phase 一段就覆盖了打快照/派生/建目标卷/挂载/传输，
+   只看「中转机·拷贝」不知道在等哪一步；这里把实时台账里这台 VM 的磁盘阶段
+   聚合成分布（例如「打快照 2/3 · 全量传输 1/3」）。数据来自 /relay 的实时
+   台账，作业结束后运行时回收、这份分布自然消失，只剩下面的持久化结果。 */
+const RELAY_PHASE_GROUPS = [
+    { phases: ['queued'], label: '排队中' },
+    { phases: ['snapshotting'], label: '打快照' },
+    { phases: ['cloning'], label: '派生中转卷' },
+    { phases: ['attaching_source', 'attaching_target'], label: '挂载卷' },
+    { phases: ['copying'], label: '全量传输' },
+    { phases: ['verifying'], label: '校验数据' },
+    { phases: ['detaching', 'cleaning'], label: '收尾清理' }
+];
+const RELAY_FINISHED_PHASES = ['done', 'cleaned', 'failed', 'failed_retained'];
+/* 没有数据面字节流动的阶段：进度条恒为 0，必须显式说明"没流量是正常的"，
+   否则 0 MiB/s 很容易被读成卡死。 */
+const RELAY_NO_FLOW_PHASES = ['queued', 'snapshotting', 'cloning', 'attaching_source', 'attaching_target'];
+
+function relayVmPhaseCounts(vm) {
+    const relay = state.relayPayload;
+    if (!relay || !vm) return null;
+    const volumes = (relay.volumes || []).filter(volume => volume.vm_id === vm.name);
+    if (!volumes.length) return null;
+    const live = volumes.filter(volume => RELAY_FINISHED_PHASES.indexOf(volume.phase || '') < 0);
+    const counts = new Map();
+    (live.length ? live : volumes).forEach(volume => {
+        const group = RELAY_PHASE_GROUPS.find(item => item.phases.indexOf(volume.phase || '') >= 0);
+        if (!group) return;
+        counts.set(group.label, (counts.get(group.label) || 0) + 1);
+    });
+    return counts.size ? counts : null;
+}
+
+function relayVmPhaseSummary(vm) {
+    const counts = relayVmPhaseCounts(vm);
+    if (!counts) return '';
+    const total = Array.from(counts.values()).reduce((sum, n) => sum + n, 0);
+    return Array.from(counts.entries())
+        .map(([label, n]) => label + ' ' + n + '/' + total)
+        .join(' · ');
+}
+
+function relayNoFlowNote(disk) {
+    if (!disk || RELAY_NO_FLOW_PHASES.indexOf(disk.phase || '') < 0) return '';
+    const waited = relayWaitText(disk, state.relayNow);
+    return '存储侧建盘，无数据面流量' + (waited ? '（' + waited + '）' : '');
+}
+
 /* 每台 VM 的云盘完成/失败块数。中转机迁移结束后运行时会被回收，
    只有在 VM 上留一份（relay_disks）才看得到这块信息。 */
 function vmDiskCell(vm) {
@@ -3902,6 +3950,9 @@ function phaseLabel(phase) {
         awaiting_cutover: '待切换',
         awaiting_disk_retry: '等待重试失败盘',
         relay_stopping_source: '中转机·停源',
+        relay_preparing: '中转机·准备中转卷',
+        relay_transferring: '中转机·全量传输',
+        // 旧作业（拆阶段前）落盘的就是 relay_copying，保留映射让历史记录仍可读。
         relay_copying: '中转机·拷贝',
         relay_creating_target_vm: '中转机·建目标机',
         success: '成功',
@@ -3979,10 +4030,12 @@ function vmPrimaryProgressHTML(vm) {
     }
     const html = relayProgressHTML(disk);
     // 打快照/派生/排队这些阶段没有字节流动，进度条是 —；这时用阶段文案
-    // 至少说清"它在哪一步"，不然 VM 列表看起来像什么都没做。
-    return html === '—' && disk.progress_label
-        ? '<div class="sec-note">' + escapeHtml(disk.progress_label) + '</div>'
-        : html;
+    // 至少说清"它在哪一步"，并显式标注"没流量是正常的"，不然 0 MiB/s
+    // 很容易被读成卡死（大盘的存储侧建盘可以几小时）。
+    if (html !== '—' || !disk.progress_label) return html;
+    const note = relayNoFlowNote(disk);
+    return '<div class="sec-note">' + escapeHtml(disk.progress_label)
+        + (note ? '　' + escapeHtml(note) : '') + '</div>';
 }
 
 function jobStage(job) {
@@ -4135,7 +4188,14 @@ function renderVmTable(vms) {
         if (vm.start_target === false) nameTd.appendChild(text('span', 'chip', '迁移后不开机'));
         tr.appendChild(nameTd);
 
-        tr.appendChild(text('td', '', phaseLabel(vm.phase) || vmStatusInfo(vm.status)[1]));
+        const phaseTd = text('td');
+        phaseTd.appendChild(document.createTextNode(
+            phaseLabel(vm.phase) || vmStatusInfo(vm.status)[1]));
+        // 这一段 VM 级 phase 覆盖了打快照/派生/建目标卷/挂载/传输，把实时分布
+        // 补在下面，才知道 6 小时到底耗在哪一步（作业结束后自动消失）。
+        const livePhase = relayVmPhaseSummary(vm);
+        if (livePhase) phaseTd.appendChild(text('div', 'sec-note', livePhase));
+        tr.appendChild(phaseTd);
 
         const progTd = text('td');
         const progressHtml = vmPrimaryProgressHTML(vm);
@@ -5832,7 +5892,9 @@ function relayPhaseBadge(volume) {
 const RELAY_WAIT_PHASES = ['queued', 'snapshotting', 'cloning', 'attaching_source', 'attaching_target'];
 function relayWaitText(volume, serverNow) {
     if (RELAY_WAIT_PHASES.indexOf(volume.phase || '') < 0) return '';
-    const started = Number(volume.updated_at) || 0;
+    // 阶段起点优先：updated_at 会被长等待里的 on_wait 每 60s 刷新（对账 GC 用），
+    // 照它算会把「打快照 3 小时」显示成「已等待 ≤60s」。
+    const started = Number(volume.phase_since) || Number(volume.updated_at) || 0;
     const now = Number(serverNow) || 0;
     if (!started || !now || now < started) return '';
     const seconds = Math.floor(now - started);

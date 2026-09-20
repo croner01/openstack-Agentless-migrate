@@ -226,3 +226,47 @@ class VmProgressColumnRenderTest(unittest.TestCase):
         # 轮询先 renderJob 再取 /relay，取到后要用实时台账补刷 VM 列表进度列。
         self.assertIn("state.relayPayload = relay;", html)
         self.assertIn("if (state.currentJob) renderVmTable(vms);", html)
+
+
+class RelayPhaseSemanticsRenderTest(unittest.TestCase):
+    """页面要能看出"卡在哪一步"：细分阶段名 + 实时阶段分布 + 无流量说明。"""
+
+    def setUp(self):
+        self.client = app_module.app.test_client()
+
+    def _html(self) -> str:
+        return self.client.get("/").get_data(as_text=True)
+
+    def test_phase_labels_split_prepare_from_transfer(self):
+        html = self._html()
+
+        self.assertIn("relay_preparing: '中转机·准备中转卷'", html)
+        self.assertIn("relay_transferring: '中转机·全量传输'", html)
+        # 旧作业落盘的 relay_copying 仍要能渲染，不能让历史记录变成空白。
+        self.assertIn("relay_copying: '中转机·拷贝'", html)
+
+    def test_vm_table_shows_live_disk_phase_distribution(self):
+        html = self._html()
+
+        self.assertIn("function relayVmPhaseSummary", html)
+        self.assertIn("function relayVmPhaseCounts", html)
+        self.assertIn("relayVmPhaseSummary(vm)", html)
+        # 阶段分组必须覆盖"没有字节流动"的那几步，否则分布里会缺块。
+        for label in ("'打快照'", "'派生中转卷'", "'挂载卷'", "'全量传输'"):
+            self.assertIn(label, html)
+
+    def test_zero_throughput_phases_are_explained(self):
+        """打快照/派生恒为 0 MiB/s：页面要说明"没流量是正常的"。"""
+        html = self._html()
+
+        self.assertIn("function relayNoFlowNote", html)
+        self.assertIn("存储侧建盘，无数据面流量", html)
+
+    def test_wait_text_uses_phase_start_not_touch(self):
+        """「已等待」用阶段起点：updated_at 会被 on_wait 每 60s 刷新。"""
+        html = self._html()
+
+        self.assertIn(
+            "const started = Number(volume.phase_since) || Number(volume.updated_at) || 0;",
+            html,
+        )

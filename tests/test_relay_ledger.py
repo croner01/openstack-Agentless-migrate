@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from relay_ledger import Ledger, VolumeTaskRecord
+from relay_ledger import Ledger, VolumeTaskRecord, set_phase
 
 
 class LedgerTest(unittest.TestCase):
@@ -141,3 +141,65 @@ class LedgerTest(unittest.TestCase):
 
         self.assertEqual(len(ledger.all()), count)
         self.assertEqual(len(Ledger.load(self.path).all()), count)
+
+
+class LedgerPhaseSinceTest(unittest.TestCase):
+    """阶段起点：``phase_since`` 只在换阶段时刷新，``updated_at`` 另行服务对账。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "relay-ledger-job-1.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_set_phase_stamps_only_on_change(self):
+        record = VolumeTaskRecord(
+            job_id="job-1", vm_id="vm-1", volume_id="vol-1", phase="queued"
+        )
+
+        set_phase(record, "snapshotting", now=100.0)
+        self.assertEqual(record.phase_since, 100.0)
+
+        # 同一个阶段再切一次（长等待里的 touch 就是这种调用）不能重置起点，
+        # 否则「打快照 3 小时」会被显示成「已等待 ≤60s」。
+        set_phase(record, "snapshotting", now=160.0)
+        self.assertEqual(record.phase_since, 100.0)
+
+        set_phase(record, "cloning", now=200.0)
+        self.assertEqual(record.phase_since, 200.0)
+
+    def test_phase_since_roundtrips(self):
+        ledger = Ledger.load(self.path)
+        record = VolumeTaskRecord(
+            job_id="job-1", vm_id="vm-1", volume_id="vol-1", phase="queued"
+        )
+        set_phase(record, "cloning", now=123.5)
+        ledger.upsert(record)
+        ledger.save()
+
+        restored = Ledger.load(self.path).get("job-1", "vol-1")
+
+        self.assertEqual(restored.phase, "cloning")
+        self.assertEqual(restored.phase_since, 123.5)
+
+    def test_old_ledger_without_phase_since_loads_with_default(self):
+        """升级前落盘的台账没有 phase_since：读成 0，由下一次 _save 补上。"""
+        payload = {
+            "records": [
+                {
+                    "job_id": "job-1",
+                    "vm_id": "vm-1",
+                    "volume_id": "vol-1",
+                    "phase": "snapshotting",
+                    "updated_at": 1000.0,
+                }
+            ]
+        }
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+        record = Ledger.load(self.path).get("job-1", "vol-1")
+
+        self.assertEqual(record.phase, "snapshotting")
+        self.assertEqual(record.phase_since, 0.0)

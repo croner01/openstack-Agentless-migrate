@@ -96,6 +96,62 @@ class JobDiagnoseApiTest(unittest.TestCase):
             {"volume_id": "vol-2", "status": "copying"},
         ]
 
+    def test_waited_seconds_follows_phase_start_not_touch(self):
+        """「已等待」必须以阶段起点算。
+
+        ``updated_at`` 会被长等待里的 ``on_wait`` 每 60s 刷新（对账 GC 靠它判
+        新鲜度），照它算会把「打快照 3 小时」显示成「已 60s」——这正是页面
+        看不出卡在哪一步、诊断结论失真的原因。
+        """
+        self._seed()
+        now = time.time()
+        record = VolumeTaskRecord(
+            job_id="diag-job",
+            vm_id="vm-1",
+            volume_id="vol-2",
+            phase="snapshotting",
+            # 阶段起点是 2 小时前，但 touch 刚刚刷新过 updated_at。
+            phase_since=now - 7200,
+            updated_at=now - 5,
+        )
+        with (
+            mock.patch.object(
+                app_module, "get_runtime", return_value=_FakeRuntime([record])
+            ),
+            mock.patch.object(app_module, "COPY_GATE", _FakeGate()),
+            mock.patch.object(app_module, "LOG_FILE", self.log_path),
+        ):
+            payload = self.client.get("/api/jobs/diag-job/diagnose").get_json()
+
+        volume = payload["relay"]["volumes"][0]
+        self.assertGreaterEqual(volume["waited_seconds"], 7100)
+        self.assertEqual(volume["phase_since"], record.phase_since)
+        # 诊断提示要说清"这一段等了 2 小时"，而不是"已 60s"。
+        self.assertIn("打快照", "\n".join(payload["hints"]))
+
+    def test_waited_seconds_falls_back_to_updated_at_without_phase_since(self):
+        """升级前的台账没有 phase_since：退回 updated_at，不能算成 0。"""
+        self._seed()
+        record = VolumeTaskRecord(
+            job_id="diag-job",
+            vm_id="vm-1",
+            volume_id="vol-2",
+            phase="cloning",
+            updated_at=time.time() - 900,
+        )
+        with (
+            mock.patch.object(
+                app_module, "get_runtime", return_value=_FakeRuntime([record])
+            ),
+            mock.patch.object(app_module, "COPY_GATE", _FakeGate()),
+            mock.patch.object(app_module, "LOG_FILE", self.log_path),
+        ):
+            payload = self.client.get("/api/jobs/diag-job/diagnose").get_json()
+
+        self.assertGreaterEqual(
+            payload["relay"]["volumes"][0]["waited_seconds"], 850
+        )
+
     def test_unknown_job_returns_404(self):
         resp = self.client.get("/api/jobs/does-not-exist/diagnose")
 

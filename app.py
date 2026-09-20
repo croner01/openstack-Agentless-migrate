@@ -1094,6 +1094,9 @@ _PHASE_TEXT = {
     "awaiting_cutover": "待切换",
     "awaiting_disk_retry": "等待重试失败盘",
     "relay_stopping_source": "中转机·停源",
+    "relay_preparing": "中转机·准备中转卷",
+    "relay_transferring": "中转机·全量传输",
+    # 旧作业（拆阶段前）落盘的就是 relay_copying，保留映射让历史记录仍可读。
     "relay_copying": "中转机·拷贝",
     "relay_creating_target_vm": "中转机·建目标机",
     "success": "成功",
@@ -1230,8 +1233,21 @@ def _relay_diagnose(job_id: str) -> dict[str, Any] | None:
                 "vm_id": record.vm_id,
                 "phase": record.phase,
                 "phase_label": relay_phase_label(record.phase),
+                # 阶段停留时长以「阶段起点」算，不能用 updated_at：长等待里的
+                # on_wait 每 60s 就把它刷成当前（对账 GC 靠它判新鲜度），照它算
+                # 会把「打快照 3 小时」显示成「已 60s」，诊断结论跟着失真。
+                "phase_since": float(
+                    record.phase_since or record.updated_at or record.created_at or now
+                ),
                 "waited_seconds": round(
-                    now - float(record.updated_at or record.created_at or now), 1
+                    now
+                    - float(
+                        record.phase_since
+                        or record.updated_at
+                        or record.created_at
+                        or now
+                    ),
+                    1,
                 ),
                 "snapshot_id": record.snapshot_id,
                 "derived_volume_id": record.derived_volume_id,

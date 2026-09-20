@@ -9,6 +9,7 @@ import logging
 import time
 from typing import Any, Callable
 
+from relay_ledger import set_phase as set_record_phase
 from relay_volumes import SourceCopy
 
 #: 明确完结、对账不再碰的阶段。failed_retained 不是终态：它带着保留期，
@@ -116,7 +117,9 @@ class RelayReaper:
             stale_phase = record.phase
             silent_seconds = max(current - float(record.updated_at or 0.0), 0.0)
             ok = self._cleanup(record)
-            record.phase = "cleaned" if ok else CLEANUP_FAILED_PHASE
+            set_record_phase(
+                record, "cleaned" if ok else CLEANUP_FAILED_PHASE, now=current
+            )
             record.retained_until = 0.0
             record.updated_at = current
             self.ledger.upsert(record)
@@ -157,7 +160,9 @@ class RelayReaper:
         current = self._now()
         for record in records:
             ok = self._cleanup(record)
-            record.phase = "cleaned" if ok else CLEANUP_FAILED_PHASE
+            set_record_phase(
+                record, "cleaned" if ok else CLEANUP_FAILED_PHASE, now=current
+            )
             record.retained_until = 0.0
             record.updated_at = current
             self.ledger.upsert(record)
@@ -191,7 +196,9 @@ class RelayReaper:
             if record.job_id != job_id or record.phase in TERMINAL_PHASES:
                 continue
             ok = self._cleanup(record)
-            record.phase = "cleaned" if ok else CLEANUP_FAILED_PHASE
+            set_record_phase(
+                record, "cleaned" if ok else CLEANUP_FAILED_PHASE, now=current
+            )
             record.retained_until = 0.0
             record.updated_at = current
             self.ledger.upsert(record)

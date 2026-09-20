@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from env_utils import env_float
 
+from relay_ledger import set_phase as set_record_phase
 from relay_protocol import DEFAULT_CHUNK, agent_supports_sparse
 from relay_transfer import TAIL_WINDOW
 from relay_volumes import SourceCopy, VolumeLifecycle
@@ -303,9 +304,22 @@ class RelayVolumeMover:
         return record
 
     def _save(self, record: Any, **fields: Any) -> None:
+        now = time.time()
+        previous_phase = str(getattr(record, "phase", "") or "")
         for key, value in fields.items():
             setattr(record, key, value)
-        record.updated_at = time.time()
+        current_phase = str(getattr(record, "phase", "") or "")
+        # 阶段起点只在真正换阶段时写一次（长等待里的 touch() 会不停刷新
+        # updated_at，对账 GC 靠它判新鲜度，不能当阶段起点用）。升级前落盘的
+        # 记录没有 phase_since，这里顺手补一次。
+        if current_phase != previous_phase:
+            set_record_phase(
+                record, current_phase, now=now, previous=previous_phase
+            )
+        elif not float(getattr(record, "phase_since", 0.0) or 0.0):
+            # 升级前落盘的记录没有阶段起点：第一次落盘就补上，不必等下次换阶段。
+            record.phase_since = now
+        record.updated_at = now
         self.ledger.upsert(record)
         self.ledger.save()
 

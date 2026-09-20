@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from env_utils import env_float, env_int, env_str
 
+from relay_ledger import set_phase as set_record_phase
 from relay_orchestrator import RelayVolumeMover, slot_wait_snapshot
 from relay_pool import RelayPool
 from relay_protocol import DEFAULT_CHUNK, issue_token
@@ -861,8 +862,9 @@ class RelayRuntime:
                 continue
             if record.phase in TERMINAL_PHASES or record.phase == "cleanup_failed":
                 continue
-            record.phase = "failed"
-            record.updated_at = time.time()
+            now = time.time()
+            set_record_phase(record, "failed", now=now)
+            record.updated_at = now
             self.ledger.upsert(record)
             sealed.append(record.key)
         if sealed:
@@ -938,8 +940,14 @@ class RelayRuntime:
                     ),
                     "progress_percent": percent,
                     "throughput_mb_s": throughput,
-                    # 打快照/派生卷这类阶段没有字节流动，页面靠 updated_at
-                    # 显示"已等待多久"，否则只能看到"暂无在途卷"。
+                    # 打快照/派生卷这类阶段没有字节流动，页面靠阶段起点
+                    # 显示"已等待多久"；updated_at 会被长等待里的 on_wait 每
+                    # 60s 刷新（对账 GC 用），拿它当起点只会显示"≤60s"。
+                    "phase_since": float(
+                        getattr(record, "phase_since", 0.0)
+                        or getattr(record, "updated_at", 0.0)
+                        or 0.0
+                    ),
                     "updated_at": float(getattr(record, "updated_at", 0.0) or 0.0),
                     # 失败保留：页面据此提示"保留到什么时候"并给释放入口。
                     "retained_until": float(

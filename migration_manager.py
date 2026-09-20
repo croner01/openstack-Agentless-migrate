@@ -340,7 +340,7 @@ class MigrationManager:
         volume_types = (options.get("volume_overrides") or {}).get(
             override_key(vm.source_server_id, vm.name)
         ) or {}
-        self._set_phase(vm, VmStatus.COPYING_VOLUMES, "relay_copying")
+        self._set_phase(vm, VmStatus.COPYING_VOLUMES, "relay_preparing")
         indexed_entries = list(enumerate([boot_entries[0]] + data_entries))
         # 续跑用的"上次逐盘结果"必须在重建 relay_disks 之前抓下来：下面那行会把
         # 明细整体覆盖成 pending，之后再读就什么都读不到了。
@@ -377,6 +377,10 @@ class MigrationManager:
         prepare_workers = int(options.get("volume_concurrency") or 1)
         active: list[Any] = []
         try:
+            # 打快照/派生/建目标空白卷是"存储侧建盘"，没有数据面流量、不占中转机
+            # 槽位，在大盘上可以几小时；与下面的数据面传输分开报，页面才不会把
+            # 0 MiB/s 读成卡死，也才能分清单卷墙钟耗在哪一段。
+            self._set_phase(vm, VmStatus.COPYING_VOLUMES, "relay_preparing")
             prepared, prepare_failures = self._prepare_relay_volumes(
                 mover,
                 vm,
@@ -394,6 +398,7 @@ class MigrationManager:
 
             # 逐盘失败不再直接判死整台 VM：健康的盘先传完，失败盘进入等待重试。
             while True:
+                self._set_phase(vm, VmStatus.COPYING_VOLUMES, "relay_transferring")
                 transfer_failures = self._relay_transfer_volumes(
                     mover, vm, active, workers=transfer_workers
                 )
@@ -417,6 +422,7 @@ class MigrationManager:
                     item["index"]: str(item.get("target_volume_id") or "")
                     for item in chosen
                 }
+                self._set_phase(vm, VmStatus.COPYING_VOLUMES, "relay_preparing")
                 prepared, retry_failures = self._prepare_relay_volumes(
                     mover,
                     vm,

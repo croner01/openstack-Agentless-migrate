@@ -1154,3 +1154,54 @@ class SlotWaitSnapshotTest(unittest.TestCase):
         finally:
             _clear_slot_wait("job-x", "vol-1")
         self.assertEqual(slot_wait_snapshot("job-x"), [])
+
+
+class RelayPhaseSinceTest(unittest.TestCase):
+    """台账阶段起点：touch 刷新 updated_at，但绝不重置 phase_since。"""
+
+    def setUp(self):
+        from relay_ledger import VolumeTaskRecord
+
+        self.VolumeTaskRecord = VolumeTaskRecord
+        self.mover = RelayVolumeMover(
+            job_id="job-1",
+            source_pool=_FakePool([]),
+            target_pool=_FakePool([]),
+            lifecycle=mock.MagicMock(),
+            state=_FakeState(),
+            ledger=_FakeLedger(),
+        )
+
+    def _record(self):
+        return self.VolumeTaskRecord(
+            job_id="job-1", vm_id="vm-1", volume_id="vol-1", phase="queued"
+        )
+
+    def test_phase_change_stamps_start_time_and_touch_keeps_it(self):
+        record = self._record()
+
+        with mock.patch("relay_orchestrator.time.time", return_value=100.0):
+            self.mover._save(record, phase="snapshotting")
+        self.assertEqual(record.phase_since, 100.0)
+        self.assertEqual(record.updated_at, 100.0)
+
+        # on_wait 的 touch：每 60s 一次，只刷新 updated_at（对账靠它判新鲜度）。
+        with mock.patch("relay_orchestrator.time.time", return_value=160.0):
+            self.mover._save(record, phase=record.phase)
+        self.assertEqual(record.phase_since, 100.0)
+        self.assertEqual(record.updated_at, 160.0)
+
+        with mock.patch("relay_orchestrator.time.time", return_value=9000.0):
+            self.mover._save(record, phase="cloning")
+        self.assertEqual(record.phase_since, 9000.0)
+
+    def test_upgraded_record_without_phase_since_gets_stamped(self):
+        """升级前落盘的记录 phase_since=0，第一次落盘时补上，不必等换阶段。"""
+        record = self._record()
+        record.phase = "cloning"
+        record.phase_since = 0.0
+
+        with mock.patch("relay_orchestrator.time.time", return_value=500.0):
+            self.mover._save(record, phase=record.phase)
+
+        self.assertEqual(record.phase_since, 500.0)

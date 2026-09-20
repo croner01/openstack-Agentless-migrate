@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from json_store import (
     atomic_write_json,
@@ -23,6 +24,10 @@ class VolumeTaskRecord:
     vm_id: str
     volume_id: str
     phase: str = "queued"
+    #: 进入当前阶段的时刻（秒）。``updated_at`` 会被长等待里的 ``on_wait`` 每 60s
+    #: 刷新（对账 GC 靠它判"这份台账还新鲜"），拿它当阶段起点会把「打快照 3 小时」
+    #: 显示成「已等待 ≤60s」——这正是页面看不出"卡在哪一步"的原因之一。
+    phase_since: float = 0.0
     snapshot_id: str = ""
     derived_volume_id: str = ""
     target_volume_id: str = ""
@@ -47,6 +52,25 @@ class VolumeTaskRecord:
     @property
     def key(self) -> str:
         return f"{self.job_id}:{self.volume_id}"
+
+
+def set_phase(
+    record: Any, phase: str, *, now: float, previous: str | None = None
+) -> None:
+    """切到新阶段；只有阶段真的变化时才刷新 ``phase_since``。
+
+    阶段停留时长（页面「已等待」/诊断「处于「打快照」已 Nh」）以它为起点，
+    而 ``updated_at`` 只服务对账 GC 的新鲜度判断，两者不能混用。
+
+    ``previous`` 供"先把新阶段写进对象、再决定是否重置起点"的调用方
+    （如编排层的 ``_save``）显式传入变化前的阶段；不传时按对象当前值判断。
+    """
+    before = (
+        str(getattr(record, "phase", "") or "") if previous is None else str(previous or "")
+    )
+    if before != str(phase or ""):
+        record.phase_since = now
+    record.phase = phase
 
 
 class Ledger:
