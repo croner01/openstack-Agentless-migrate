@@ -47,6 +47,49 @@ class StopSignalTest(unittest.TestCase):
         self.assertIn("停机信号中断", vm.volumes[0].error)
 
 
+class RbdNameMappingTest(unittest.TestCase):
+    """源/目标 RBD 名由各自环境解析，不能在卷映射时统一拼 volume-。"""
+
+    def test_build_volume_tasks_uses_side_specific_resolved_names(self):
+        ceph_utils = mock.Mock()
+        ceph_utils.resolve_source_rbd_name.side_effect = lambda volume_id, **_: {
+            "s-boot": "volume-s-boot",
+            "s-data": "s-data",
+        }[volume_id]
+        ceph_utils.resolve_target_rbd_name.side_effect = lambda volume_id, **_: {
+            "t-boot": "t-boot",
+            "t-data": "volume-t-data",
+        }[volume_id]
+        manager = MigrationManager(None, None, ceph_utils=ceph_utils)
+        vm = VmTask(name="vm1", target_az="az1")
+
+        manager._build_volume_tasks(
+            vm,
+            source_boot_entries=[{"volume_id": "s-boot", "size": 10}],
+            source_data_entries=[{"volume_id": "s-data", "size": 20}],
+            target_entries=[
+                {"volume_id": "t-boot", "size": 10},
+                {"volume_id": "t-data", "size": 20},
+            ],
+            target_data_volume_ids=["t-data"],
+            source_pool="src-pool",
+            target_pool="dst-pool",
+            source_rbd_name_template="volume-{volume_id}",
+            target_rbd_name_template="",
+        )
+
+        self.assertEqual(
+            [(item.source_rbd_name, item.target_rbd_name) for item in vm.volumes],
+            [("volume-s-boot", "t-boot"), ("s-data", "volume-t-data")],
+        )
+        ceph_utils.resolve_source_rbd_name.assert_any_call(
+            "s-boot", template="volume-{volume_id}", expected_size_gb=10
+        )
+        ceph_utils.resolve_target_rbd_name.assert_any_call(
+            "t-data", template="", expected_size_gb=20
+        )
+
+
 class TargetPowerStateTest(unittest.TestCase):
     """「迁移后不开机」：RBD 路径跳过 os-start，中转机路径建机后再关掉。"""
 

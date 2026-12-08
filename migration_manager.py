@@ -267,6 +267,12 @@ class MigrationManager:
             target_data_volume_ids=target_data_volume_ids,
             source_pool=str(options.get("source_ceph_pool") or ""),
             target_pool=str(options.get("target_ceph_pool") or ""),
+            source_rbd_name_template=str(
+                options.get("source_rbd_name_template") or ""
+            ),
+            target_rbd_name_template=str(
+                options.get("target_rbd_name_template") or ""
+            ),
         )
         logging.info(
             "[MIGRATION] VM %s 卷映射: %s",
@@ -1665,6 +1671,8 @@ class MigrationManager:
         target_data_volume_ids: list[str],
         source_pool: str = "",
         target_pool: str = "",
+        source_rbd_name_template: str = "",
+        target_rbd_name_template: str = "",
     ) -> None:
         target_boot_entries = [
             entry
@@ -1688,19 +1696,50 @@ class MigrationManager:
         for role, source_entry, target_entry in pairs:
             source_id = source_entry["volume_id"]
             target_id = target_entry["volume_id"]
+            size = source_entry.get("size") or target_entry.get("size") or 0
             tasks.append(
                 VolumeTask(
                     source_volume_id=source_id,
-                    source_rbd_name=f"volume-{source_id}",
+                    source_rbd_name=self._resolve_rbd_name(
+                        "source",
+                        source_id,
+                        size=size,
+                        template=source_rbd_name_template,
+                    ),
                     target_volume_id=target_id,
-                    target_rbd_name=f"volume-{target_id}",
-                    size=source_entry.get("size") or target_entry.get("size") or 0,
+                    target_rbd_name=self._resolve_rbd_name(
+                        "target",
+                        target_id,
+                        size=size,
+                        template=target_rbd_name_template,
+                    ),
+                    size=size,
                     source_pool=source_pool,
                     target_pool=target_pool,
                     mode=vm.mode,
                 )
             )
         vm.volumes = tasks
+
+    def _resolve_rbd_name(
+        self,
+        side: str,
+        volume_id: str,
+        *,
+        size: int,
+        template: str,
+    ) -> str:
+        resolver = getattr(self.ceph_utils, f"resolve_{side}_rbd_name", None)
+        if callable(resolver):
+            resolved = resolver(
+                volume_id,
+                template=template,
+                expected_size_gb=int(size or 0),
+            )
+            if isinstance(resolved, str) and resolved:
+                return resolved
+        # 兼容只实现底层 rbd 命令的测试替身/旧调用；生产路径始终走解析器。
+        return f"volume-{volume_id}"
 
     def _volume_progress_cb(self, vm: VmTask, volume: VolumeTask):
         """统一的卷拷贝进度回调：全量与增量（基像/增量轮次）共用同一套语义。

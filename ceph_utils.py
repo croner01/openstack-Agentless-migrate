@@ -26,6 +26,10 @@ class ValidationError(ValueError):
     """Raised when a RBD pool/image identifier is not safe to use."""
 
 
+class RbdNameResolutionError(ValueError):
+    """Raised when a Cinder volume cannot be mapped to one RBD image."""
+
+
 LAYOUT_EQ_FIELDS = ("order", "stripe_unit", "stripe_count", "data_pool", "size")
 
 #: 决定"目标映像能否承载源数据"的特性集合：缺任何一个都拒绝换入。
@@ -44,6 +48,10 @@ LAYOUT_FEATURES = frozenset(
 )
 
 STAGE_SUFFIX = "-mig-stage"
+
+#: 未配置环境模板时自动探测的 RBD 名格式。Cinder RBD 默认使用
+#: ``volume-<uuid>``，部分定制环境直接使用 ``<uuid>``。
+DEFAULT_RBD_NAME_TEMPLATES = ("volume-{volume_id}", "{volume_id}")
 
 #: `rbd info` 判定"映像不存在"的特征。退出码 2 = ENOENT，其余措辞兼容各版本。
 _MISSING_IMAGE_MARKERS = (
@@ -496,6 +504,10 @@ class CephUtils:
         self.target_conf = target_conf
         self.target_pool = target_pool
         self._runner = runner or subprocess.run
+        #: 名称解析结果按端缓存，避免同一台 VM 的每块盘都重复探测。
+        self._rbd_name_lock = threading.Lock()
+        self._source_rbd_name_template = ""
+        self._target_rbd_name_template = ""
         self._validate_identifier(source_pool, "source_pool")
         self._validate_identifier(target_pool, "target_pool")
 
@@ -551,6 +563,179 @@ class CephUtils:
 
     def _rbd_spec(self, pool: str, name: str) -> str:
         return f"{pool}/{name}"
+
+    def resolve_source_rbd_name(
+        self,
+        volume_id: str,
+        *,
+        template: str = "",
+        expected_size_gb: int = 0,
+    ) -> str:
+        """把源端 Cinder 卷 UUID 解析成真实 RBD 映像名。"""
+        return self._resolve_rbd_name(
+            conf=self.source_conf,
+            pool=self.source_pool,
+            volume_id=volume_id,
+            template=template,
+            expected_size_gb=expected_size_gb,
+            cache_attr="_source_rbd_name_template",
+            side="源",
+        )
+
+    def resolve_target_rbd_name(
+        self,
+        volume_id: str,
+        *,
+        template: str = "",
+        expected_size_gb: int = 0,
+    ) -> str:
+        """把目标端 Cinder 卷 UUID 解析成真实 RBD 映像名。"""
+        return self._resolve_rbd_name(
+            conf=self.target_conf,
+            pool=self.target_pool,
+            volume_id=volume_id,
+            template=template,
+            expected_size_gb=expected_size_gb,
+            cache_attr="_target_rbd_name_template",
+            side="目标",
+        )
+
+    def _resolve_rbd_name(
+        self,
+        *,
+        conf: str,
+        pool: str,
+        volume_id: str,
+        template: str,
+        expected_size_gb: int,
+        cache_attr: str,
+        side: str,
+    ) -> str:
+        volume_id = str(volume_id or "").strip()
+        if not volume_id:
+            raise RbdNameResolutionError(f"{side}卷 UUID 为空，无法定位 RBD 映像")
+
+        with self._rbd_name_lock:
+            configured = str(template or "").strip()
+            if configured:
+                name = self._render_rbd_name(configured, volume_id)
+                info = self._probe_rbd_image(conf, pool, name)
+                if info is None:
+                    raise RbdNameResolutionError(
+                        f"{side}卷 {volume_id} 按模板 {configured!r} 未找到 RBD 映像 "
+                        f"{pool}/{name}"
+                    )
+                mismatch = self._rbd_size_mismatch(info, expected_size_gb)
+                if mismatch:
+                    raise RbdNameResolutionError(
+                        f"{side}卷 {volume_id} 对应的 RBD 映像 {pool}/{name} "
+                        f"大小不匹配：{mismatch}"
+                    )
+                return name
+
+            cached = str(getattr(self, cache_attr, "") or "")
+            if cached:
+                cached_name = self._render_rbd_name(cached, volume_id)
+                info = self._probe_rbd_image(conf, pool, cached_name)
+                if info is not None:
+                    mismatch = self._rbd_size_mismatch(info, expected_size_gb)
+                    if not mismatch:
+                        return cached_name
+                    logging.warning(
+                        "[MIGRATION] %s卷 %s 的缓存 RBD 名 %s/%s 大小不匹配：%s",
+                        side,
+                        volume_id,
+                        pool,
+                        cached_name,
+                        mismatch,
+                    )
+
+            templates: list[str] = []
+            for item in (cached, *DEFAULT_RBD_NAME_TEMPLATES):
+                if item and item not in templates:
+                    templates.append(item)
+
+            matches: list[tuple[str, str]] = []
+            mismatches: list[str] = []
+            for candidate_template in templates:
+                name = self._render_rbd_name(candidate_template, volume_id)
+                info = self._probe_rbd_image(conf, pool, name)
+                if info is None:
+                    continue
+                mismatch = self._rbd_size_mismatch(info, expected_size_gb)
+                if mismatch:
+                    mismatches.append(f"{pool}/{name}（{mismatch}）")
+                    continue
+                matches.append((candidate_template, name))
+
+            if len(matches) > 1:
+                names = "、".join(f"{pool}/{name}" for _, name in matches)
+                raise RbdNameResolutionError(
+                    f"{side}卷 {volume_id} 同时匹配多个 RBD 映像：{names}；"
+                    f"无法自动判断，请配置{side} RBD 名模板"
+                )
+            if matches:
+                chosen_template, chosen_name = matches[0]
+                setattr(self, cache_attr, chosen_template)
+                logging.info(
+                    "[MIGRATION] %s卷 %s 使用 RBD 映像 %s/%s（模板 %s）",
+                    side,
+                    volume_id,
+                    pool,
+                    chosen_name,
+                    chosen_template,
+                )
+                return chosen_name
+
+            if mismatches:
+                raise RbdNameResolutionError(
+                    f"{side}卷 {volume_id} 找到 RBD 映像但大小不匹配："
+                    + "、".join(mismatches)
+                )
+            tried = "、".join(
+                self._render_rbd_name(item, volume_id) for item in templates
+            )
+            raise RbdNameResolutionError(
+                f"{side}卷 {volume_id} 在 pool {pool} 中未找到对应 RBD 映像；"
+                f"已尝试：{tried}。如命名规则不同，请配置{side} RBD 名模板"
+            )
+
+    def _render_rbd_name(self, template: str, volume_id: str) -> str:
+        values = {
+            "volume_id": volume_id,
+            "volume_uuid": volume_id,
+            "uuid": volume_id,
+            "id": volume_id,
+        }
+        try:
+            name = template.format(**values)
+        except (KeyError, IndexError, ValueError) as exc:
+            raise RbdNameResolutionError(
+                f"非法 RBD 名模板 {template!r}：{exc}"
+            ) from exc
+        try:
+            self._validate_identifier(name, "rbd_name")
+        except ValidationError as exc:
+            raise RbdNameResolutionError(str(exc)) from exc
+        return name
+
+    def _probe_rbd_image(self, conf: str, pool: str, name: str) -> dict[str, Any] | None:
+        try:
+            return self._info(conf, pool, name)
+        except subprocess.CalledProcessError as exc:
+            if is_missing_image_error(exc):
+                return None
+            raise
+
+    @staticmethod
+    def _rbd_size_mismatch(info: dict[str, Any], expected_size_gb: int) -> str:
+        if not expected_size_gb:
+            return ""
+        expected = int(float(expected_size_gb) * 1024**3)
+        actual = int(info.get("size") or 0)
+        if actual == expected:
+            return ""
+        return f"期望 {expected} 字节，实际 {actual} 字节"
 
     def _export_import(
         self,

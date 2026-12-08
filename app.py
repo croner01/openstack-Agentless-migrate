@@ -1451,6 +1451,16 @@ def _build_migrate_options(
         "target_ceph_pool": request.form.get("target_ceph_pool")
         or (profile.target_ceph_pool if profile else None)
         or "volumes",
+        "source_rbd_name_template": (
+            request.form.get("source_rbd_name_template")
+            or (profile.source_rbd_name_template if profile else None)
+            or ""
+        ).strip(),
+        "target_rbd_name_template": (
+            request.form.get("target_rbd_name_template")
+            or (profile.target_rbd_name_template if profile else None)
+            or ""
+        ).strip(),
         "admin_password": (request.form.get("admin_password") or "").strip()
         or default_vm_pass,
         "vm_concurrency": _positive_int(request.form.get("vm_concurrency"), 1, 10),

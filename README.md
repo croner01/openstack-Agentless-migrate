@@ -156,7 +156,7 @@ RBD 路径的 `progressBarHTML`（「百分比 · 速率」+ 进度条），阶�
 
 ## 环境档案
 
-环境配置页支持把源/目标 OpenStack 凭据与 Ceph conf 保存为命名档案
+环境配置页支持把源/目标 OpenStack 凭据、Ceph conf、pool 与 RBD 名模板保存为命名档案
 （`uploads/environment-profiles.json`，0600，密文落盘，与中转机共用主密钥）。
 提交作业时选择档案即可复用；密码与 conf 不回显，留空表示沿用旧值。
 不选档案时行为与旧版完全一致。迁移清单默认折叠为摘要行，支持按子网/网络名
@@ -639,8 +639,8 @@ preflight（`migration_manager._prepare_target_resources`），逐卷逐端口�
 
 跨作业复用参数走两条既有路径，不再有独立的「策略模板」概念：
 
-- **环境档案**（`environment_profiles.py`）：源/目标凭据、Ceph conf、pool 与
-  `target_volume_type` 加密落盘，一次配置多次引用；
+- **环境档案**（`environment_profiles.py`）：源/目标凭据、Ceph conf、pool、
+  RBD 名模板与 `target_volume_type` 加密落盘，一次配置多次引用；
 - **回放上次提交参数**：提交时整份表单 + 逐台规划行 + 目标目录快照进作业
   （`POST /api/migrate` 的 `submit_snapshot` / `GET /api/jobs/<id>/params`），
   在作业详情「回放参数重新提交」即可改完再提，口径与该作业当时完全一致。
@@ -978,8 +978,9 @@ env:
 
 ## 增量迁移故障排查（rbd）
 
-排查前先记住两件事：**RBD 映像名不是虚拟机名**，而是 Cinder 卷 UUID
-（`volume-<volume-uuid>`，暂存卷再加 `-mig-stage` 后缀）；**cron 之外的
+排查前先记住两件事：**RBD 映像名不是虚拟机名**，而是 Cinder 卷 UUID 在
+Ceph 侧的映射名（常见 `volume-<volume-uuid>`，也有的环境直接用 `<uuid>`；
+以日志「卷映射」里的实际名称为准，暂存卷再加 `-mig-stage` 后缀）；**cron 之外的
 `rbd --conf` 必须写成 Pod 内的绝对路径**，否则报
 `global_init: unable to open config file from search list ...`。
 
@@ -987,9 +988,9 @@ env:
 POD=$(kubectl -n migrate get pod -l app=openstack-vm-migration -o name | head -1)
 JOB=<job_id>                      # 形如 cb53115c5c35
 D=/app/uploads/$JOB               # 每个 job 一份 source/target_ceph.conf
-SRC=volumes/volume-<源卷uuid>      # 日志里「卷映射」的第一个元素
-STAGE=volumes/volume-<目标卷uuid>-mig-stage
-DST=volumes/volume-<目标卷uuid>
+SRC=volumes/<日志里「卷映射」的源 RBD 名>
+STAGE=volumes/<日志里「卷映射」的目标 RBD 名>-mig-stage
+DST=volumes/<日志里「卷映射」的目标 RBD 名>
 
 # 0. 数据面客户端必须与集群同代（14.2.22 nautilus）
 kubectl -n migrate exec $POD -- rbd --version
@@ -1061,7 +1062,10 @@ kubectl -n migrate exec $POD -- md5sum $D/source_ceph.conf $D/target_ceph.conf
   用 `GET /v3/auth/projects` 自动解析为 UUID，同名无法唯一确定时会报错并
   列出候选 UUID，不会静默选错；
 - 源与目标 OpenStack/Ceph 必须能被运行本服务的节点访问；
-- 源卷 RBD 名假定为 `volume-<uuid>`，执行前会通过 `rbd info` 校验；
+- RBD 名默认自动探测 `volume-<uuid>` 与 `<uuid>`，执行前会通过 `rbd info`
+  校验存在性和卷大小；环境命名规则不同时，可在环境档案/向导的「源 RBD 名模板」
+  或「目标 RBD 名模板」里配置，例如 `volume-{volume_id}`、`{volume_id}` 或
+  `cinder-{volume_id}`。模板留空表示自动探测；
 - RBD 导入后不迁移快照与克隆关系，仅迁移当前卷数据；
 - Job 状态保存在进程内，进程/容器重启后运行中任务会中断；
 - 源 VM 成功后不会被自动删除，请人工确认后再下线。

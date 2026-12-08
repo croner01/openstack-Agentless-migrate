@@ -302,6 +302,17 @@ class RelayPageRenderTest(unittest.TestCase):
         ):
             self.assertIn(f'id="{element_id}"', html)
 
+    def test_rbd_name_templates_are_configurable_per_side(self):
+        html = self._html()
+
+        for name in (
+            "source_rbd_name_template",
+            "target_rbd_name_template",
+        ):
+            self.assertIn(f'name="{name}"', html)
+            self.assertIn(f'id="pf-{name}"', html)
+        self.assertIn("留空自动探测", html)
+
     def test_checklist_has_summary_and_bulk_controls(self):
         html = self._html()
 

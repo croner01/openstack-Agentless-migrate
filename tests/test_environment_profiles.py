@@ -26,12 +26,14 @@ class EnvironmentProfileStoreTest(unittest.TestCase):
             "source_password": "s3cret",
             "source_ceph_conf": "[global]\nmon_host = 1.2.3.4",
             "source_ceph_pool": "volumes",
+            "source_rbd_name_template": "volume-{volume_id}",
             "target_auth_url": "http://dst:5000/v3",
             "target_project_id": "pid-1",
             "target_username": "admin",
             "target_password": "t3cret",
             "target_ceph_conf": "[global]\nmon_host = 5.6.7.8",
             "target_ceph_pool": "volumes",
+            "target_rbd_name_template": "{volume_id}",
             "target_volume_type": "ssd",
         }
 
@@ -45,6 +47,8 @@ class EnvironmentProfileStoreTest(unittest.TestCase):
         self.assertEqual(
             reloaded.reveal(profile, "target_ceph_conf"), "[global]\nmon_host = 5.6.7.8"
         )
+        self.assertEqual(profile.source_rbd_name_template, "volume-{volume_id}")
+        self.assertEqual(profile.target_rbd_name_template, "{volume_id}")
 
     def test_public_list_masks_secrets(self):
         self.store.save(self._payload())

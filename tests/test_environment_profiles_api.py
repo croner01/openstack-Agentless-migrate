@@ -36,11 +36,13 @@ class EnvironmentProfileApiTest(unittest.TestCase):
                 "source_username": "admin",
                 "source_password": "s3cret",
                 "source_ceph_conf": "[global]\nmon_host = 1.2.3.4",
+                "source_rbd_name_template": "volume-{volume_id}",
                 "target_auth_url": "http://dst:5000/v3",
                 "target_project_id": "pid-1",
                 "target_username": "admin",
                 "target_password": "t3cret",
                 "target_ceph_conf": "[global]\nmon_host = 5.6.7.8",
+                "target_rbd_name_template": "{volume_id}",
             },
         ).get_json()["profile"]
 
@@ -198,6 +200,29 @@ class EnvironmentProfileApiTest(unittest.TestCase):
         # 落盘时会补结尾换行：ceph 会静默丢掉没有换行的最后一行配置。
         self.assertEqual(Path(src_conf).read_text(), "[global]\nmon_host = 1.2.3.4\n")
         self.assertEqual(Path(dst_conf).read_text(), "[global]\nmon_host = 5.6.7.8\n")
+
+    def test_migrate_options_inherit_and_override_rbd_name_templates(self):
+        profile = self._seed_profile()
+        store = app_module._environment_profile_store()
+        with app_module.app.test_request_context(
+            "/api/migrate",
+            method="POST",
+            data={
+                "profile_id": profile["profile_id"],
+                "source_rbd_name_template": "{volume_id}",
+            },
+        ):
+            options = app_module._build_migrate_options(
+                job_id="job-1",
+                source_auth={"auth_url": "http://src"},
+                target_auth={"auth_url": "http://dst"},
+                source_conf_path="/tmp/source.conf",
+                target_conf_path="/tmp/target.conf",
+                profile=store.get(profile["profile_id"]),
+            )
+
+        self.assertEqual(options["source_rbd_name_template"], "{volume_id}")
+        self.assertEqual(options["target_rbd_name_template"], "{volume_id}")
 
 
 if __name__ == "__main__":

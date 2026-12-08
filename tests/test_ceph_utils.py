@@ -16,6 +16,7 @@ from ceph_utils import (
     IncrementalSession,
     LayoutMismatchError,
     RBD_TIMEOUT_RC,
+    RbdNameResolutionError,
     StageImageMissingError,
     ValidationError,
     assert_layout_matches,
@@ -341,6 +342,80 @@ class ImageProbeSemanticsTest(unittest.TestCase):
         detail = describe_process_error(exc)
         self.assertIn("rc=16", detail)
         self.assertIn("image has watchers", detail)
+
+
+class RbdNameResolutionTest(unittest.TestCase):
+    """Cinder 卷 UUID 到 RBD 映像名的映射不能写死 volume- 前缀。"""
+
+    SIZE = 10 * 1024**3
+
+    @staticmethod
+    def _ceph(images: dict[str, int]) -> CephUtils:
+        def runner(command, **kwargs):
+            if "info --format json" in " ".join(command):
+                spec = command[-1]
+                name = spec.split("/", 1)[1]
+                if name not in images:
+                    raise subprocess.CalledProcessError(
+                        2,
+                        command,
+                        stderr=(
+                            f"rbd: error opening image {name}: "
+                            "(2) No such file or directory"
+                        ),
+                    )
+                return CompletedFake(json.dumps({"size": images[name]}))
+            return CompletedFake("")
+
+        return CephUtils(
+            source_conf="s.conf",
+            source_pool="volumes",
+            target_conf="t.conf",
+            target_pool="volumes",
+            runner=runner,
+        )
+
+    def test_source_falls_back_to_plain_uuid(self):
+        ceph = self._ceph({"vol-1": self.SIZE})
+
+        name = ceph.resolve_source_rbd_name("vol-1", expected_size_gb=10)
+
+        self.assertEqual(name, "vol-1")
+
+    def test_target_uses_explicit_template(self):
+        ceph = self._ceph({"cinder-vol-2": self.SIZE})
+
+        name = ceph.resolve_target_rbd_name(
+            "vol-2", template="cinder-{volume_id}", expected_size_gb=10
+        )
+
+        self.assertEqual(name, "cinder-vol-2")
+
+    def test_auto_detection_rejects_ambiguous_names(self):
+        ceph = self._ceph({"vol-3": self.SIZE, "volume-vol-3": self.SIZE})
+
+        with self.assertRaises(RbdNameResolutionError) as ctx:
+            ceph.resolve_source_rbd_name("vol-3", expected_size_gb=10)
+
+        self.assertIn("多个", str(ctx.exception))
+
+    def test_size_mismatch_is_not_accepted(self):
+        ceph = self._ceph({"vol-4": self.SIZE - 1})
+
+        with self.assertRaises(RbdNameResolutionError) as ctx:
+            ceph.resolve_target_rbd_name("vol-4", expected_size_gb=10)
+
+        self.assertIn("大小", str(ctx.exception))
+
+    def test_explicit_template_missing_raises_clear_error(self):
+        ceph = self._ceph({"volume-vol-5": self.SIZE})
+
+        with self.assertRaises(RbdNameResolutionError) as ctx:
+            ceph.resolve_source_rbd_name(
+                "vol-5", template="{volume_id}", expected_size_gb=10
+            )
+
+        self.assertIn("vol-5", str(ctx.exception))
 
 
 class ExportImportAttributionTest(unittest.TestCase):

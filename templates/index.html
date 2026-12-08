@@ -753,6 +753,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                                     <div><label class="form-label">项目域</label><input class="fld" name="source_project_domain_name" value="Default"></div>
                                     <div class="full" data-cfg-group="ceph"><label class="form-label">源 Ceph 配置文件</label><input type="file" class="fld" name="source_ceph_conf_file"></div>
                                     <div data-cfg-group="ceph"><label class="form-label">源 Pool</label><input class="fld mono" name="source_ceph_pool" value="volumes"></div>
+                                    <div data-cfg-group="ceph"><label class="form-label">源 RBD 名模板</label><input class="fld mono" name="source_rbd_name_template" placeholder="如 volume-{volume_id}，留空自动探测"></div>
                                 </div>
                                 <div id="source-project-picker" class="hidden" style="margin-top:10px"></div>
                             </div>
@@ -772,6 +773,7 @@ body.wizard-view .toast-box { bottom: 92px; }
                                     <div><label class="form-label">项目域</label><input class="fld" name="target_project_domain_name" value="Default"></div>
                                     <div class="full" data-cfg-group="ceph"><label class="form-label">目标 Ceph 配置文件</label><input type="file" class="fld" name="target_ceph_conf_file"></div>
                                     <div data-cfg-group="ceph"><label class="form-label">目标 Pool</label><input class="fld mono" name="target_ceph_pool" value="volumes"></div>
+                                    <div data-cfg-group="ceph"><label class="form-label">目标 RBD 名模板</label><input class="fld mono" name="target_rbd_name_template" placeholder="如 volume-{volume_id}，留空自动探测"></div>
                                 </div>
                                 <div id="target-project-picker" class="hidden" style="margin-top:10px"></div>
                             </div>
@@ -1127,6 +1129,8 @@ body.wizard-view .toast-box { bottom: 92px; }
             <div><label class="form-label">目标项目域</label><input class="fld" id="pf-target_project_domain_name" value="Default"></div>
             <div><label class="form-label">源 Pool</label><input class="fld mono" id="pf-source_ceph_pool" value="volumes"></div>
             <div><label class="form-label">目标 Pool</label><input class="fld mono" id="pf-target_ceph_pool" value="volumes"></div>
+            <div><label class="form-label">源 RBD 名模板</label><input class="fld mono" id="pf-source_rbd_name_template" placeholder="如 volume-{volume_id}，留空自动探测"></div>
+            <div><label class="form-label">目标 RBD 名模板</label><input class="fld mono" id="pf-target_rbd_name_template" placeholder="如 volume-{volume_id}，留空自动探测"></div>
             <div class="full"><label class="form-label">目标卷类型</label><input class="fld mono" id="pf-target_volume_type" placeholder="留空使用目标默认"></div>
             <div class="full"><label class="form-label">源 Ceph conf（上传覆盖）</label><input type="file" class="fld" id="pf-source_conf_file"></div>
             <div class="full"><label class="form-label">目标 Ceph conf（上传覆盖）</label><input type="file" class="fld" id="pf-target_conf_file"></div>
@@ -1883,9 +1887,10 @@ function fillProfileForm(profile) {
             password.placeholder = profile[`has_${prefix}_password`] ? '已配置（留空沿用档案）' : '';
         }
     });
-    ['source_ceph_pool', 'target_ceph_pool', 'target_volume_type'].forEach(name => {
+    ['source_ceph_pool', 'target_ceph_pool', 'source_rbd_name_template',
+     'target_rbd_name_template', 'target_volume_type'].forEach(name => {
         const el = $(`[name="${name}"]`);
-        if (el && profile[name]) el.value = profile[name];
+        if (el) el.value = profile[name] || (name.indexOf('pool') >= 0 ? 'volumes' : '');
     });
     const hint = $('#profile-ceph-hint');
     if (hint) {
@@ -1969,7 +1974,8 @@ function openProfDrawer(profile) {
             pass.placeholder = profile && profile['has_' + prefix + '_password'] ? '已配置（留空沿用）' : '';
         }
     });
-    ['source_ceph_pool', 'target_ceph_pool', 'target_volume_type'].forEach(name => {
+    ['source_ceph_pool', 'target_ceph_pool', 'source_rbd_name_template',
+     'target_rbd_name_template', 'target_volume_type'].forEach(name => {
         const el = $('#pf-' + name);
         if (el) el.value = (profile && profile[name]) || (name.indexOf('pool') >= 0 ? 'volumes' : '');
     });
@@ -1991,7 +1997,8 @@ async function saveProfileFromDrawer() {
         const pass = $('#pf-' + prefix + '_password');
         payload[prefix + '_password'] = pass ? pass.value : '';
     });
-    ['source_ceph_pool', 'target_ceph_pool', 'target_volume_type'].forEach(name => {
+    ['source_ceph_pool', 'target_ceph_pool', 'source_rbd_name_template',
+     'target_rbd_name_template', 'target_volume_type'].forEach(name => {
         const el = $('#pf-' + name);
         if (el) payload[name] = el.value.trim();
     });
@@ -3422,6 +3429,8 @@ async function startMigration() {
         if (targetConfFile) data.append('target_ceph_conf_file', targetConfFile);
         data.append('source_ceph_pool', $('[name="source_ceph_pool"]').value.trim());
         data.append('target_ceph_pool', $('[name="target_ceph_pool"]').value.trim());
+        data.append('source_rbd_name_template', $('[name="source_rbd_name_template"]').value.trim());
+        data.append('target_rbd_name_template', $('[name="target_rbd_name_template"]').value.trim());
         data.append('admin_password', ($('[name="admin_password"]').value || '').trim());
         data.append('target_volume_type', $('[name="target_volume_type"]').value.trim());
         data.append('data_channel', $('#data-channel') ? $('#data-channel').value : 'rbd');

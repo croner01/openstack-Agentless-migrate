@@ -43,6 +43,8 @@ PLAIN_FIELDS = (
     "target_project_id",
     "source_ceph_pool",
     "target_ceph_pool",
+    "source_rbd_name_template",
+    "target_rbd_name_template",
     "target_volume_type",
 )
 
@@ -69,6 +71,8 @@ class EnvironmentProfile:
     target_ceph_conf: str = ""
     source_ceph_pool: str = "volumes"
     target_ceph_pool: str = "volumes"
+    source_rbd_name_template: str = ""
+    target_rbd_name_template: str = ""
     target_volume_type: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
